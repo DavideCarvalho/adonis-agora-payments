@@ -241,11 +241,11 @@ importers:
         specifier: 3.1.1
         version: 3.1.1(supports-color@10.2.2)
       '@testcontainers/mysql':
-        specifier: 12.2.1
-        version: 12.2.1(bare-buffer@3.7.3)(supports-color@10.2.2)
+        specifier: 12.2.2
+        version: 12.2.2(bare-buffer@3.7.3)(supports-color@10.2.2)
       '@testcontainers/postgresql':
-        specifier: 12.2.1
-        version: 12.2.1(bare-buffer@3.7.3)(supports-color@10.2.2)
+        specifier: 12.2.2
+        version: 12.2.2(bare-buffer@3.7.3)(supports-color@10.2.2)
       '@types/luxon':
         specifier: 3.7.6
         version: 3.7.6
@@ -1976,11 +1976,11 @@ packages:
       '@types/react':
         optional: true
 
-  '@testcontainers/mysql@12.2.1':
-    resolution: {integrity: sha512-iNPquIpCf6MufZ1gVxIgKH1bXSkFkyagk7GGPq66oOzfq7Kt/b3gvPVfXWMZQfpxVPpzlEosAjDlUdZjxPwm4A==}
+  '@testcontainers/mysql@12.2.2':
+    resolution: {integrity: sha512-+W40Vg34Gfp3/SPRQwcpfFZL8M2z5ogw+Y6AJUg0ELawwdz7TD4DH8cWcEdbWS1sjdWgcvDAY30oaSDIiXFWww==}
 
-  '@testcontainers/postgresql@12.2.1':
-    resolution: {integrity: sha512-MIbI5KjZ9M4SY4+xzxg/w4ZLBeV+Jd6ognXoWn7dh/mhIhBbn7ss0MiZHNg2XbCbu03BW9YQ9+H9xW8PFkJWaA==}
+  '@testcontainers/postgresql@12.2.2':
+    resolution: {integrity: sha512-ePhFeUswU6aHJ1HETznfnVKuR0KYtGkMfqE1DTltgSt21WokXFby/I+c7g/fPXSE9sfxfE+GtyoUeohejpVcSA==}
 
   '@testing-library/dom@10.4.2':
     resolution: {integrity: sha512-yzr2S9HyAIdhz2/6qHgbs665Q7PKVcDF05vsOlHPxG1mo36gKVesdYVeDLnXgfjJ03CrKRk08knc6+E/9m8v2Q==}
@@ -6324,7 +6324,7 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.3
 
-  '@testcontainers/mysql@12.2.1(bare-buffer@3.7.3)(supports-color@10.2.2)':
+  '@testcontainers/mysql@12.2.2(bare-buffer@3.7.3)(supports-color@10.2.2)':
     dependencies:
       testcontainers: 12.2.2(bare-buffer@3.7.3)(supports-color@10.2.2)
     transitivePeerDependencies:
@@ -6333,7 +6333,7 @@ snapshots:
       - react-native-b4a
       - supports-color
 
-  '@testcontainers/postgresql@12.2.1(bare-buffer@3.7.3)(supports-color@10.2.2)':
+  '@testcontainers/postgresql@12.2.2(bare-buffer@3.7.3)(supports-color@10.2.2)':
     dependencies:
       testcontainers: 12.2.2(bare-buffer@3.7.3)(supports-color@10.2.2)
     transitivePeerDependencies:

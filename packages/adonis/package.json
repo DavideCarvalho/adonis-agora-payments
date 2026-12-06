@@ -201,7 +201,7 @@
     "better-sqlite3": "13.2.0",
     "ioredis": "6.0.0",
     "luxon": "3.7.2",
-    "mysql2": "3.24.6",
+    "mysql2": "3.26.1",
     "pg": "8.23.1",
     "stripe": "23.1.0",
     "typescript": "7.0.2",

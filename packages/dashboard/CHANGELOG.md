@@ -1,5 +1,11 @@
 # @adonis-agora/payments-dashboard
 
+## 1.0.1
+
+### Patch Changes
+
+- [#336](https://github.com/DavideCarvalho/adonis-agora-payments/pull/336) [`4c14210`](https://github.com/DavideCarvalho/adonis-agora-payments/commit/4c142106a66ba17871ce5e57bbfd976b2ba1f80b) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.0.0
 
 ### Major Changes

@@ -80,6 +80,7 @@ describe('InfinitePayDriver', () => {
       expect(url).toBe('https://api.checkout.infinitepay.io/links');
       // The endpoint is public: the handle is the identity, and no credential is sent.
       expect(headers.Authorization).toBeUndefined();
+      expect(headers['X-Api-Key']).toBeUndefined();
       expect(body).toMatchObject({
         handle: 'minha_loja',
         order_nsu: 'order_local_1',
@@ -128,6 +129,120 @@ describe('InfinitePayDriver', () => {
     );
     vi.unstubAllGlobals();
     expect((event.data as { externalReference?: string }).externalReference).toBe('order:42');
+  });
+
+  it('sends per-link options with the X-Api-Key header and validates the payload', async () => {
+    const fetchMock = stubFetch({ url: 'https://checkout.infinitepay.com.br/minha_loja?lenc=x' });
+    const validUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    try {
+      await makeDriver({ apiKey: 'inchk_test' }).createCheckout({
+        amount: 1500,
+        successUrl: 'https://app.example.com/thanks',
+        externalReference: 'order:42',
+        metadata: {
+          options: {
+            single_payment: true,
+            valid_until: validUntil,
+            payment_methods_enabled: ['credit_card', 'pix', 'pix'],
+            assured_installments: 3,
+            require_delivery_address: false,
+            discounts: { pix: 5, credit_card: 2.5 },
+          },
+        },
+      });
+      const { headers, body } = lastCall(fetchMock);
+      expect(headers['X-Api-Key']).toBe('inchk_test');
+      expect(body.handle).toBe('minha_loja');
+      expect(body.options).toEqual({
+        single_payment: true,
+        valid_until: validUntil,
+        payment_methods_enabled: ['credit_card', 'pix'],
+        assured_installments: 3,
+        require_delivery_address: false,
+        discounts: { pix: 5, credit_card: 2.5 },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reads INFINITEPAY_API_KEY as the fallback for the API-key header', async () => {
+    vi.stubEnv('INFINITEPAY_API_KEY', 'inchk_env');
+    const fetchMock = stubFetch({ url: 'https://checkout.infinitepay.com.br/minha_loja?lenc=x' });
+    try {
+      await makeDriver().createCheckout({
+        amount: 1500,
+        successUrl: 'https://app.example.com/thanks',
+        metadata: { options: { single_payment: true } },
+      });
+      expect(lastCall(fetchMock).headers['X-Api-Key']).toBe('inchk_env');
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses per-link options without an API key instead of creating an unsafe link', async () => {
+    const fetchMock = stubFetch({ url: 'https://checkout.infinitepay.com.br/minha_loja?lenc=x' });
+    try {
+      await expect(
+        makeDriver().createCheckout({
+          amount: 1500,
+          successUrl: 'https://app.example.com/thanks',
+          metadata: { options: { single_payment: true } },
+        }),
+      ).rejects.toThrow(/require an API key.*INFINITEPAY_API_KEY/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('validates option fields before calling the gateway', async () => {
+    const fetchMock = stubFetch({ url: 'https://checkout.infinitepay.com.br/minha_loja?lenc=x' });
+    const driver = makeDriver({ apiKey: 'inchk_test' });
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const cases: Array<[unknown, RegExp]> = [
+      [null, /must be an object/],
+      [{ nope: true }, /unknown field "nope"/],
+      [{ assured_installments: 13 }, /integer from 0 to 12/],
+      [{ assured_installments: 1.5 }, /integer from 0 to 12/],
+      [{ require_delivery_address: 'yes' }, /must be a boolean/],
+      [{ single_payment: 'yes' }, /single_payment must be a boolean/],
+      [{ valid_until: 'not-a-date' }, /not a valid ISO 8601/],
+      [{ valid_until: new Date(Date.now() - 1000).toISOString() }, /must be in the future/],
+      [
+        { valid_until: new Date(Date.now() + 400 * 24 * 60 * 60 * 1000).toISOString() },
+        /within one year/,
+      ],
+      [{ payment_methods_enabled: [] }, /non-empty array/],
+      [{ payment_methods_enabled: ['boleto'] }, /accepts only/],
+      [{ discounts: { boleto: 5 } }, /only "pix" and "credit_card"/],
+      [{ discounts: { pix: 0 } }, /greater than 0/],
+      [{ discounts: { pix: 100 } }, /less than 100/],
+    ];
+    try {
+      for (const [options, pattern] of cases) {
+        await expect(
+          driver.createCheckout({
+            amount: 1500,
+            successUrl: 'https://app.example.com/thanks',
+            metadata: { options },
+          }),
+        ).rejects.toThrow(pattern);
+      }
+      // A valid option alone still works after all refusals.
+      await expect(
+        driver.createCheckout({
+          amount: 1500,
+          successUrl: 'https://app.example.com/thanks',
+          metadata: { options: { single_payment: true, valid_until: future } },
+        }),
+      ).resolves.toBeDefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('refuses a cart whose lines do not add up to the checkout amount', async () => {

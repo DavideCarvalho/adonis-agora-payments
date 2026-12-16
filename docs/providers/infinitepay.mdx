@@ -23,11 +23,13 @@ handed out by email; the driver deliberately does not build on it.
 - **Methods**: pix, credit_card — what the hosted page settles with (`capture_method` comes
   back as one of the two). **No boleto.** These are the methods a *link* accepts; routing a
   charge here still fails, because there is no charge API.
-- **Setup**: `payments.infinitepay({ handle, webhookUrl })` — `INFINITEPAY_HANDLE`.
-- **Credential**: a **`handle`** (your InfiniteTag), not a secret key. The checkout endpoint
-  is public and takes no credentials at all; the handle is what identifies the merchant.
-  Enable *Vendas → Checkout → Configurações → Habilitar Checkout Integrado* in the
-  InfinitePay app first, or link creation is refused.
+- **Setup**: `payments.infinitepay({ handle, webhookUrl, apiKey })` — `INFINITEPAY_HANDLE`,
+  `INFINITEPAY_WEBHOOK_URL`, `INFINITEPAY_API_KEY`.
+- **Credential**: a **`handle`** (your InfiniteTag) is enough to create a plain link — the
+  checkout endpoint is public and identifies the merchant by handle. Per-link `options`
+  (single payment, expiry, method toggles, discounts, installments) also require an API key
+  (`inchk_…`), sent as `X-Api-Key`. Enable *Vendas → Checkout → Configurações → Habilitar
+  Checkout Integrado* in the InfinitePay app first, or link creation is refused.
 - **Money**: integer centavos, on both sides. No conversion.
 - **Capabilities**: `{ refunds: false, invoices: false, subscriptions: false }`.
 
@@ -42,6 +44,8 @@ export default defineConfig({
     infinitepay: payments.infinitepay({
       handle: env.get('INFINITEPAY_HANDLE'),
       webhookUrl: env.get('INFINITEPAY_WEBHOOK_URL'),
+      // Optional: only needed for per-link `metadata.options` (single_payment, valid_until…).
+      apiKey: env.get('INFINITEPAY_API_KEY'),
     }),
   },
 })
@@ -77,6 +81,35 @@ cancel destination. `planId`/`trialDays` are refused outright.
 to `amount` — a mismatch throws rather than charging a different number), `customer`
 (`{ name, email, phone_number }`) and `address` (`{ cep, street, neighborhood, number,
 complement }`). Both are write-only: nothing reads them back.
+
+### Per-link options
+
+Without `options`, a link **never expires and accepts more than one payment**. Pass
+`metadata.options` to set them; doing so requires `apiKey` (the driver refuses, instead of
+calling the API with a link missing the restrictions), sent as `X-Api-Key`:
+
+```ts
+const session = await payments.driver('infinitepay').createCheckout({
+  amount: 1500,
+  description: 'Curso de Vendas Online',
+  successUrl: 'https://app.example.com/obrigado',
+  externalReference: 'order:42',
+  metadata: {
+    options: {
+      single_payment: true,
+      valid_until: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      payment_methods_enabled: ['credit_card', 'pix'],
+    },
+  },
+})
+```
+
+All fields are documented in `InfinitePayCheckoutOptions`:
+`single_payment`, `valid_until` (ISO 8601, future, at most one year out),
+`payment_methods_enabled` (card is always on; only Pix can be disabled),
+`discounts` (`{ pix?, credit_card? }`, `> 0` and `< 100`), `assured_installments`
+(integer 0–12) and `require_delivery_address`. The driver validates them before calling
+InfinitePay and throws a clear error for unknown fields or out-of-range values.
 
 <Callout title="idempotencyKey does not deduplicate here">
 InfinitePay documents no idempotency mechanism. `idempotencyKey` is only a last-resort source

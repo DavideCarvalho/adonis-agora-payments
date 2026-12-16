@@ -59,6 +59,35 @@ export interface InfinitePayCheckInput {
   slug: string;
 }
 
+/** Payment methods a link's `options.payment_methods_enabled` accepts. Card is always on. */
+export type InfinitePayPaymentMethod = 'credit_card' | 'pix';
+
+/** Percentage discounts by payment method (`> 0` and `< 100`). */
+export interface InfinitePayDiscounts {
+  pix?: number;
+  credit_card?: number;
+}
+
+/**
+ * Per-link customization passed as `metadata.options` on `createCheckout`. Requires
+ * `apiKey` (sent as `X-Api-Key` on that call); without it the driver refuses rather than
+ * silently creating a link that never expires and accepts multiple payments.
+ */
+export interface InfinitePayCheckoutOptions {
+  /** 0–12: how many installments have their fees absorbed by the seller (0 = none). */
+  assured_installments?: number;
+  /** Whether the checkout asks the buyer for a delivery address. */
+  require_delivery_address?: boolean;
+  /** `true` closes the link after its first payment; later attempts are blocked. */
+  single_payment?: boolean;
+  /** ISO 8601 expiry, in the future and at most one year from link creation. */
+  valid_until?: string;
+  /** Offer Pix and/or card (card is always enabled by InfinitePay; only Pix can be turned off). */
+  payment_methods_enabled?: InfinitePayPaymentMethod[];
+  /** Percentage discount by method, e.g. `{ pix: 5 }`. */
+  discounts?: InfinitePayDiscounts;
+}
+
 interface InfinitePayLinkResponse {
   url: string;
 }
@@ -127,6 +156,7 @@ export class InfinitePayDriver implements PaymentsDriver {
 
   #baseUrl: string;
   #handle: string;
+  #apiKey: string | undefined;
   #webhookUrl: string | undefined;
 
   constructor(_ctx: EmitInvoiceContext, config: InfinitePayDriverConfig = {}) {
@@ -136,6 +166,7 @@ export class InfinitePayDriver implements PaymentsDriver {
       env: 'INFINITEPAY_HANDLE',
       value: config.handle,
     });
+    this.#apiKey = config.apiKey ?? process.env.INFINITEPAY_API_KEY;
     this.#baseUrl = config.baseUrl ?? 'https://api.checkout.infinitepay.io';
     this.#webhookUrl = config.webhookUrl ?? process.env.INFINITEPAY_WEBHOOK_URL;
   }
@@ -163,6 +194,7 @@ export class InfinitePayDriver implements PaymentsDriver {
 
     const items = this.#items(input);
     const orderNsu = this.#orderNsu(input);
+    const options = this.#checkoutOptions(input);
     const webhookUrl = (input.metadata?.webhookUrl as string | undefined) ?? this.#webhookUrl;
     const body: Record<string, unknown> = {
       handle: this.#handle,
@@ -172,11 +204,16 @@ export class InfinitePayDriver implements PaymentsDriver {
       ...(webhookUrl !== undefined ? { webhook_url: webhookUrl } : {}),
       ...(input.metadata?.customer !== undefined ? { customer: input.metadata.customer } : {}),
       ...(input.metadata?.address !== undefined ? { address: input.metadata.address } : {}),
+      ...(options !== undefined ? { options } : {}),
     };
 
     const data = await this.#request<InfinitePayLinkResponse>('/links', {
       method: 'POST',
       body,
+      // Options are authenticated by the API key (the plain link is public and uses handle).
+      ...(options !== undefined && this.#apiKey !== undefined
+        ? { headers: { 'X-Api-Key': this.#apiKey } }
+        : {}),
     });
     if (typeof data.url !== 'string' || data.url === '') {
       throw new Error(
@@ -473,6 +510,133 @@ export class InfinitePayDriver implements PaymentsDriver {
     );
   }
 
+  #checkoutOptions(input: CheckoutInput): InfinitePayCheckoutOptions | undefined {
+    const raw = input.metadata?.options;
+    if (raw === undefined) return undefined;
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(
+        '[payments] InfinitePay `metadata.options` must be an object with the per-link options ' +
+          '(`single_payment`, `valid_until`, `payment_methods_enabled`, `discounts`, ' +
+          '`assured_installments`, `require_delivery_address`).',
+      );
+    }
+    if (this.#apiKey === undefined || this.#apiKey === '') {
+      throw new Error(
+        '[payments] InfinitePay checkout options require an API key. Set `INFINITEPAY_API_KEY` ' +
+          'or pass `apiKey` to `payments.infinitepay()`. Without options the link never expires ' +
+          'and accepts more than one payment.',
+      );
+    }
+
+    const known = new Set([
+      'assured_installments',
+      'require_delivery_address',
+      'single_payment',
+      'valid_until',
+      'payment_methods_enabled',
+      'discounts',
+    ]);
+    const source = raw as Record<string, unknown>;
+    for (const key of Object.keys(source)) {
+      if (!known.has(key)) {
+        throw new Error(
+          `[payments] InfinitePay checkout options has unknown field "${key}". ` +
+            `Known fields: ${[...known].join(', ')}.`,
+        );
+      }
+    }
+
+    const options: InfinitePayCheckoutOptions = {};
+    if (source.assured_installments !== undefined) {
+      const value = source.assured_installments;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 12) {
+        throw new Error(
+          '[payments] InfinitePay options.assured_installments must be an integer from 0 to 12.',
+        );
+      }
+      options.assured_installments = value;
+    }
+    if (source.require_delivery_address !== undefined) {
+      if (typeof source.require_delivery_address !== 'boolean') {
+        throw new Error(
+          '[payments] InfinitePay options.require_delivery_address must be a boolean.',
+        );
+      }
+      options.require_delivery_address = source.require_delivery_address;
+    }
+    if (source.single_payment !== undefined) {
+      if (typeof source.single_payment !== 'boolean') {
+        throw new Error('[payments] InfinitePay options.single_payment must be a boolean.');
+      }
+      options.single_payment = source.single_payment;
+    }
+    if (source.valid_until !== undefined) {
+      if (typeof source.valid_until !== 'string' || source.valid_until.trim() === '') {
+        throw new Error(
+          '[payments] InfinitePay options.valid_until must be an ISO 8601 date-time string.',
+        );
+      }
+      const expiry = Date.parse(source.valid_until);
+      if (!Number.isFinite(expiry)) {
+        throw new Error(
+          `[payments] InfinitePay options.valid_until "${source.valid_until}" is not a valid ISO 8601 date-time.`,
+        );
+      }
+      const now = Date.now();
+      if (expiry <= now) {
+        throw new Error('[payments] InfinitePay options.valid_until must be in the future.');
+      }
+      if (expiry > now + 365 * 24 * 60 * 60 * 1000) {
+        throw new Error(
+          '[payments] InfinitePay options.valid_until must be within one year from link creation.',
+        );
+      }
+      options.valid_until = source.valid_until;
+    }
+    if (source.payment_methods_enabled !== undefined) {
+      const value = source.payment_methods_enabled;
+      if (!Array.isArray(value) || value.length === 0) {
+        throw new Error(
+          '[payments] InfinitePay options.payment_methods_enabled must be a non-empty array of "credit_card" and/or "pix".',
+        );
+      }
+      const methods: InfinitePayPaymentMethod[] = [];
+      for (const method of value) {
+        if (method !== 'credit_card' && method !== 'pix') {
+          throw new Error(
+            `[payments] InfinitePay options.payment_methods_enabled accepts only "credit_card" and "pix" (received ${JSON.stringify(method)}).`,
+          );
+        }
+        if (!methods.includes(method)) methods.push(method);
+      }
+      options.payment_methods_enabled = methods;
+    }
+    if (source.discounts !== undefined) {
+      const value = source.discounts;
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(
+          '[payments] InfinitePay options.discounts must be an object with `pix`/`credit_card` percentages.',
+        );
+      }
+      const discounts: InfinitePayDiscounts = {};
+      for (const [method, rate] of Object.entries(value as Record<string, unknown>)) {
+        if (method !== 'pix' && method !== 'credit_card') {
+          throw new Error(
+            `[payments] InfinitePay options.discounts accepts only "pix" and "credit_card" keys (received "${method}").`,
+          );
+        }
+        if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0 || rate >= 100) {
+          throw new Error(
+            `[payments] InfinitePay options.discounts.${method} must be a number greater than 0 and less than 100.`,
+          );
+        }
+        discounts[method] = rate;
+      }
+      options.discounts = discounts;
+    }
+    return options;
+  }
+
   #mapPayment(payload: InfinitePayWebhookPayload): Payment {
     const amount = payload.paid_amount ?? payload.amount ?? 0;
     const payment: Payment = {
@@ -509,13 +673,19 @@ export class InfinitePayDriver implements PaymentsDriver {
 
   async #request<T>(
     path: string,
-    options: { method?: string; body?: Record<string, unknown> } = {},
+    options: {
+      method?: string;
+      body?: Record<string, unknown>;
+      headers?: Record<string, string>;
+    } = {},
   ): Promise<T> {
-    // No auth header: the checkout endpoints are public and identify the merchant by `handle`.
+    // Link creation without options is public (handle identifies the merchant). Options
+    // carry the `X-Api-Key` header; `payment_check` stays public by handle.
     return httpRequest<T>(path, {
       baseUrl: this.#baseUrl,
       ...(options.method !== undefined ? { method: options.method } : {}),
       ...(options.body !== undefined ? { body: options.body } : {}),
+      ...(options.headers !== undefined ? { headers: options.headers } : {}),
     });
   }
 }

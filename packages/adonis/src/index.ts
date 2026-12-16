@@ -247,8 +247,11 @@ export type {
 export type {
   InfinitePayAddressInput,
   InfinitePayCheckInput,
+  InfinitePayCheckoutOptions,
   InfinitePayCustomerInput,
+  InfinitePayDiscounts,
   InfinitePayItem,
+  InfinitePayPaymentMethod,
 } from './drivers/infinitepay.js';
 export type { WooviSubAccount } from './drivers/woovi.js';
 export type { EnsureCustomerOptions } from './ensure_customer.js';

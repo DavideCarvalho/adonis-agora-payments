@@ -150,11 +150,19 @@ export interface PagarmeDriverConfig {
 export interface InfinitePayDriverConfig {
   /**
    * Your InfiniteTag — the merchant handle the public checkout endpoint identifies you by.
-   * This is not a secret key: InfinitePay's checkout API takes no credentials at all.
-   * Defaults to `env.get('INFINITEPAY_HANDLE')`. "Checkout Integrado" must be enabled in
-   * the InfinitePay app before links can be created.
+   * Required: the driver refuses to boot without it. Defaults to `env.get('INFINITEPAY_HANDLE')`.
+   * "Checkout Integrado" must be enabled in the InfinitePay app before links can be created.
    */
   handle?: string;
+  /**
+   * InfinitePay API key (`inchk_…`), created under Checkout → Configurações → API Keys.
+   * Only needed for per-link `metadata.options` (`single_payment`, `valid_until`,
+   * `payment_methods_enabled`, `discounts`, `assured_installments`,
+   * `require_delivery_address`); creating a plain link uses only the public `handle`.
+   * Sent as the `X-Api-Key` header on link creation when options are present.
+   * Defaults to `env.get('INFINITEPAY_API_KEY')`.
+   */
+  apiKey?: string;
   /** Base URL of the checkout API. Defaults to `https://api.checkout.infinitepay.io`. */
   baseUrl?: string;
   /**

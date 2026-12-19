@@ -1,5 +1,11 @@
 # @adonis-agora/payments
 
+## 1.3.0
+
+### Minor Changes
+
+- [#350](https://github.com/DavideCarvalho/adonis-agora-payments/pull/350) [`f7b0738`](https://github.com/DavideCarvalho/adonis-agora-payments/commit/f7b0738f00adc5bc15009299ea893f27ce70f6fe) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Support `configProvider` resolution and live config reload on the main singleton (`reload(nextConfig?)`), with validation, atomic swap, rollback to the previous config on failure, and boot-only field guards.
+
 ## 1.2.0
 
 ### Minor Changes

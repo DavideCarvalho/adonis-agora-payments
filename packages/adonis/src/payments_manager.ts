@@ -15,15 +15,16 @@ import {
   findOwnedCustomer,
   resolveCurrentOwner,
 } from './current_customer.js';
-import type { PaymentsConfig } from './define_config.js';
+import { defineConfig, type PaymentsConfig } from './define_config.js';
 import type { PaymentsDriver } from './driver.js';
-import type { InvoiceManager } from './invoice/invoice_manager.js';
+import { InvoiceManager, resolveInvoiceProviders } from './invoice/invoice_manager.js';
 import { gatewayPerforms, type SubscriptionOperation } from './subscription_lifecycle.js';
 import { resolveSubscriptionMode, type SubscriptionsConfig } from './subscription_mode.js';
 import { SubscriptionsApi } from './subscriptions_api.js';
 import type { PaymentsHubApi } from './topology/tenant.js';
 import type { PaymentMethodName } from './types.js';
 import { PAYMENT_METHOD_NAMES } from './types.js';
+import { assertWebhookVerification } from './webhook_security.js';
 
 export interface PaymentsManagerOptions {
   drivers: Map<string, PaymentsDriver>;
@@ -49,6 +50,13 @@ export interface PaymentsManagerOptions {
   userOwnerType?: string;
   /** `topology: 'tenant'`: the control plane calls beyond the gateway. */
   hub?: () => PaymentsHubApi | undefined;
+  /** The resolved config this manager was built from (informational; see `config`). */
+  config?: PaymentsConfig;
+  /**
+   * The provider's live-reload entry point (`reload(nextConfig?)`), when built by the provider.
+   * Re-resolves the app's config source and rebuilds everything config-dependent atomically.
+   */
+  reload?: (nextConfig?: unknown) => Promise<PaymentsConfig>;
 }
 
 export class PaymentsManager {
@@ -69,8 +77,12 @@ export class PaymentsManager {
   #tenancyOption: PaymentsTenancyOption | undefined;
   #userOwnerType: string;
   #hub: (() => PaymentsHubApi | undefined) | undefined;
+  #config: PaymentsConfig | undefined;
+  #reload: ((nextConfig?: unknown) => Promise<PaymentsConfig>) | undefined;
 
   constructor(options: PaymentsManagerOptions) {
+    this.#reload = options.reload;
+    this.#config = options.config;
     this.#hub = options.hub;
     this.#tenancyOption = options.tenancy;
     this.#userOwnerType = options.userOwnerType ?? 'User';
@@ -92,6 +104,106 @@ export class PaymentsManager {
     this.#defaultName = options.defaultName ?? names[0] ?? '';
     this.#subscriptionsConfig = options.subscriptions;
     this.#store = options.store;
+  }
+
+  /** The resolved config this manager currently serves (undefined for a hand-built manager). */
+  get config(): PaymentsConfig | undefined {
+    return this.#config;
+  }
+
+  /**
+   * Replaces the config-dependent pieces of the manager IN PLACE: drivers, invoice providers,
+   * `methods`, the default provider, `subscriptions`, `tenancy`, `userOwnerType`, the store getter
+   * and the `hub` getter. The manager instance, its `drivers` consumers (through the getter) and
+   * `subscriptions()` stay the same. Bound method proxies are cleared so the next `driver('pix')`
+   * builds against the new driver map instead of returning a proxy closed over an old driver.
+   */
+  applyOptions(options: PaymentsManagerOptions): void {
+    this.#hub = options.hub;
+    this.#tenancyOption = options.tenancy;
+    this.#userOwnerType = options.userOwnerType ?? 'User';
+    this.#drivers = options.drivers;
+    this.#invoices = options.invoices;
+    this.#methods = options.methods ?? {};
+    const names = [...this.#drivers.keys()];
+    this.#defaultName = options.defaultName ?? names[0] ?? '';
+    this.#subscriptionsConfig = options.subscriptions;
+    this.#store = options.store;
+    this.#boundDrivers = new Map();
+    if (options.config !== undefined) this.#config = options.config;
+    if (options.reload !== undefined) this.#reload = options.reload;
+  }
+
+  /**
+   * Apply a new config without a redeploy. With no argument, the PaymentsProvider re-resolves
+   * the stored source (`config/payments.ts` — a plain config or a configProvider) and rebuilds
+   * drivers, invoice providers and the billing layer atomically. Pass a config (or a config
+   * provider) to apply that directly instead.
+   *
+   * Validation and every build happen before the swap; if anything throws, the error propagates
+   * and the previous config/drivers/store keep working. The manager instance is kept.
+   */
+  async reload(nextConfig?: unknown): Promise<PaymentsConfig> {
+    if (this.#reload) return this.#reload(nextConfig);
+    if (nextConfig === undefined) {
+      throw new Error(
+        '[payments] reload() without a config needs config/payments.ts as a config provider (or the PaymentsProvider booted)',
+      );
+    }
+    return this.#reloadDirect(nextConfig);
+  }
+
+  /**
+   * Standalone fallback for a manager built by hand (not by PaymentsProvider): reload from a
+   * plain config object. It rebuilds late invoice providers, drivers and routing, and validates
+   * webhook credentials before applying. Tenant/control-plane topologies and the billing layer
+   * need the provider.
+   */
+  async #reloadDirect(raw: unknown): Promise<PaymentsConfig> {
+    if (
+      raw !== null &&
+      typeof raw === 'object' &&
+      'type' in raw &&
+      typeof (raw as { resolver?: unknown }).resolver === 'function'
+    ) {
+      throw new Error(
+        '[payments] an un-resolved config provider needs the PaymentsProvider: call reload() on the booted manager to resolve it',
+      );
+    }
+    const config = defineConfig((raw ?? {}) as PaymentsConfig);
+    const topology = config.topology ?? 'standalone';
+    if (topology !== 'standalone') {
+      throw new Error(
+        `[payments] reload(config) on a hand-built manager only supports standalone; the PaymentsProvider handles "${topology}"`,
+      );
+    }
+    let invoices: InvoiceManager | undefined;
+    if (config.invoice) {
+      invoices = new InvoiceManager(
+        await resolveInvoiceProviders(config.invoice),
+        config.invoice.default,
+      );
+    }
+    const drivers = await resolveDrivers(config, invoices);
+    assertWebhookVerification(drivers, {
+      ...(config.allowUnverifiedWebhooks !== undefined
+        ? { allowUnverifiedWebhooks: config.allowUnverifiedWebhooks }
+        : {}),
+    });
+    this.applyOptions({
+      drivers,
+      ...(invoices !== undefined ? { invoices } : {}),
+      ...(config.methods !== undefined ? { methods: config.methods } : {}),
+      ...(config.default !== undefined ? { defaultName: config.default } : {}),
+      ...(config.subscriptions !== undefined ? { subscriptions: config.subscriptions } : {}),
+      ...(config.tenancy !== undefined ? { tenancy: config.tenancy } : {}),
+      ...(config.userOwnerType !== undefined ? { userOwnerType: config.userOwnerType } : {}),
+      ...(this.#store !== undefined ? { store: this.#store } : {}),
+      ...(this.#hub !== undefined ? { hub: this.#hub } : {}),
+      ...(this.#reload !== undefined ? { reload: this.#reload } : {}),
+      config,
+    });
+    return config;
   }
 
   /**

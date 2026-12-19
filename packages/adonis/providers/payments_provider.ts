@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { configProvider } from '@adonisjs/core';
 import type { HttpContext } from '@adonisjs/core/http';
 import type { ApplicationService, HttpRouterService } from '@adonisjs/core/types';
 import { CARD_SCRIPT } from '../src/account_console/card_script.js';
@@ -20,7 +21,10 @@ import {
   resolveRole,
 } from '../src/billing/resolve_dispatch.js';
 import { isInjectableAsLucid, resolveBillingStore } from '../src/billing/resolve_store.js';
-import type { DurableEngineLike } from '../src/billing/webhook_dispatcher.js';
+import type {
+  DurableEngineLike,
+  WebhookDispatcherOptions,
+} from '../src/billing/webhook_dispatcher.js';
 import { WebhookDispatcher } from '../src/billing/webhook_dispatcher.js';
 import type { WebhookHandler } from '../src/billing/webhook_processor.js';
 import { WebhookProcessor } from '../src/billing/webhook_processor.js';
@@ -29,7 +33,7 @@ import {
   createConsoleActions,
   resolveAppWebhookHandlers,
 } from '../src/dashboard/api_core.js';
-import type { BillingHandlers, PaymentsConfig } from '../src/define_config.js';
+import { type BillingHandlers, defineConfig, type PaymentsConfig } from '../src/define_config.js';
 import {
   newPaymentsTraceId,
   type PaymentsTraceFrame,
@@ -62,7 +66,11 @@ import {
   resolveRedisConnection,
 } from '../src/federation/redis_channel.js';
 import { InvoiceManager, resolveInvoiceProviders } from '../src/invoice/invoice_manager.js';
-import { PaymentsManager, resolveDrivers } from '../src/payments_manager.js';
+import {
+  PaymentsManager,
+  type PaymentsManagerOptions,
+  resolveDrivers,
+} from '../src/payments_manager.js';
 import {
   getBillingStore,
   setBillingStore,
@@ -104,11 +112,28 @@ import { assertWebhookVerification } from '../src/webhook_security.js';
  * billing layer (store + webhook processor + dispatcher), and mounts the webhook route
  * under `/payments/webhook/:provider`.
  */
+/** Config-dependent manager pieces for one resolved config, built before any swap. */
+interface PreparedManager {
+  options: PaymentsManagerOptions;
+  tenantRuntime?: TenantRuntime | undefined;
+  hubApi?: PaymentsHubApi | undefined;
+}
+
+/** Config-dependent billing-layer pieces for one resolved config, built before any swap. */
+interface PreparedBilling {
+  store: BillingStore;
+  processor: WebhookProcessor;
+  mode: ReturnType<typeof resolveDispatchMode>;
+}
+
 export default class PaymentsProvider {
   #webhook: WebhookDispatcher | undefined;
+  #processor: WebhookProcessor | undefined;
   /** Held for the webhook route: a REFUSED delivery is filed here, having no ledger row. */
   #store: BillingStore | undefined;
   #secret: string | undefined;
+  /** The manager singleton built by this provider (kept so `reload()` can update it in place). */
+  #manager: PaymentsManager | undefined;
   /** `topology: 'tenant'`: the client and remote drivers. */
   #tenant: TenantRuntime | undefined;
   #pump: HubEventPump | undefined;
@@ -116,8 +141,15 @@ export default class PaymentsProvider {
   #describeTimer: NodeJS.Timeout | undefined;
   /** `topology: 'control-plane'`. */
   #controlPlane: PaymentsControlPlane | undefined;
+  /** The raw `config/payments.ts` entry as loaded (a plain object or a configProvider). */
+  #rawConfig: unknown;
+  #rawConfigCaptured = false;
+  /** The last config resolved and applied successfully. */
+  #config: PaymentsConfig | undefined;
   /** See {@link PaymentsProvider.#resolvedConfig}. */
   #resolvedConfigPromise: Promise<PaymentsConfig> | undefined;
+  /** Serializes overlapping reloads so an older one cannot replace a newer one. */
+  #reloadQueue: Promise<unknown> = Promise.resolve();
   #redisServer: { stop(): Promise<void>; notify(partition: string): Promise<void> } | undefined;
   /** `consoleCommands`: the channel this app answers another app's payments console on. */
   #consoleChannel: RedisConsoleChannel | undefined;
@@ -132,9 +164,9 @@ export default class PaymentsProvider {
   constructor(protected app: ApplicationService) {}
 
   register() {
-    const config = this.app.config.get<PaymentsConfig>('payments', {});
-    // A typo in an action name (or `consoleCommands` on a tenant) fails the boot, not a refund.
-    validateConsoleCommands(config.consoleCommands, config.topology);
+    // Capture the source as exported by config/payments.ts. It may be a plain object or a
+    // configProvider created with `configProvider.create(...)` from `@adonisjs/core`.
+    this.#captureRawConfig();
 
     /*
      * String alias for the manager, so `services/payments` can resolve it the way every
@@ -146,41 +178,14 @@ export default class PaymentsProvider {
     this.app.container.alias('payments.manager', PaymentsManager);
 
     this.app.container.singleton(PaymentsManager, async () => {
-      // A tenant's url/token/partition: what config/payments.ts sets, else authkit-client's.
       const config = await this.#resolvedConfig();
-      // Build invoice providers first so drivers can resolve them from their ctx (a
-      // charge with `invoice: true|'name'` emits through the invoice provider).
-      let invoices: InvoiceManager | undefined;
-      if (config.invoice) {
-        const providers = await resolveInvoiceProviders(config.invoice);
-        invoices = new InvoiceManager(providers);
+      const prepared = await this.#prepareManager(config);
+      if (prepared.tenantRuntime) {
+        this.#tenant ??= prepared.tenantRuntime;
+        this.#hubApi ??= prepared.hubApi;
       }
-      const topology = resolveTopology(config);
-      if (topology === 'tenant') {
-        this.#tenant ??= buildTenantRuntime(config);
-        this.#hubApi ??= createPaymentsHubApi(
-          this.#tenant.client,
-          () => this.#pump ?? this.#manualPump(config),
-        );
-      }
-      const drivers =
-        topology === 'tenant'
-          ? new Map<string, PaymentsDriver>(this.#tenant?.drivers ?? new Map())
-          : await resolveDrivers(config, invoices);
-      const manager = new PaymentsManager({
-        drivers,
-        ...(invoices !== undefined ? { invoices } : {}),
-        ...(config.methods !== undefined ? { methods: config.methods } : {}),
-        ...(config.default !== undefined ? { defaultName: config.default } : {}),
-        ...(config.subscriptions !== undefined ? { subscriptions: config.subscriptions } : {}),
-        ...(config.tenancy !== undefined ? { tenancy: config.tenancy } : {}),
-        ...(config.userOwnerType !== undefined ? { userOwnerType: config.userOwnerType } : {}),
-        // Lazy on purpose: this runs before the billing layer is built in `boot()`, so
-        // resolving the store here would either fail or force billing on apps that route
-        // every subscription to the gateway and never need it.
-        store: () => getBillingStore(),
-        hub: () => this.#hubApi,
-      });
+      const manager = new PaymentsManager(prepared.options);
+      this.#manager = manager;
       // Hand the manager to the lazy `services/main` singleton so `getPayments()` works.
       setPayments(manager);
       return manager;
@@ -251,19 +256,233 @@ export default class PaymentsProvider {
   }
 
   /**
-   * `config/payments.ts`, with a tenant's missing `url`/`token`/`partition` filled in from
-   * `@adonis-agora/authkit-client` (`tenantOf`, detected by shape). Resolved once; throws, naming
-   * both fixes, when a field resolves from neither.
+   * Live config reload without a redeploy. With no argument, re-resolves the stored
+   * `config/payments.ts` source (a plain config object or a `configProvider` from
+   * `@adonisjs/core`) and applies it atomically. A config/configProvider may be passed to
+   * `reload(nextConfig)` instead.
+   *
+   * Everything config-dependent is built and validated before any swap: drivers, invoice
+   * providers, `methods`/`default`/`subscriptions`/`tenancy`/`userOwnerType`, the billing layer
+   * (store, handlers, webhook dispatcher/processor), and the tenant/control-plane runtime
+   * objects where applicable. If resolution, validation or any factory throws, the promise
+   * rejects and the previous config keeps working. The `PaymentsManager` singleton is updated in
+   * place, so application code holding it (or `getPayments()`) sees the new config. In-flight
+   * requests/webhook work finish with the processor they started on.
+   *
+   * Structural changes that need new routes/process wiring are refused with the previous config
+   * kept: `topology`, `billing.role`, `billing.enabled`, and mounted route paths. The federated
+   * `consoleCommands` channel is not restarted by reload.
+   */
+  reload(nextConfig?: unknown): Promise<PaymentsConfig> {
+    const run = this.#reloadQueue.then(() => this.#performReload(nextConfig));
+    this.#reloadQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  #captureRawConfig(): void {
+    if (this.#rawConfigCaptured) return;
+    this.#rawConfig = this.app.config.get<unknown>('payments', {});
+    this.#rawConfigCaptured = true;
+  }
+
+  /** The config source as currently exported by `config/payments.ts`. */
+  #rawConfigSource(): unknown {
+    this.#captureRawConfig();
+    return this.app.config.get<unknown>('payments', this.#rawConfig);
+  }
+
+  /**
+   * Resolve one raw config entry: a plain `defineConfig({...})` object, or a
+   * `configProvider.create(async (app) => ...)` object resolved with the app (so a config server
+   * or `@adonis-agora/config` can feed it). Then run the library's own validation and fill a
+   * tenant's missing identity fields from authkit-client.
+   */
+  async #resolveConfig(raw: unknown): Promise<PaymentsConfig> {
+    const resolved = ((await configProvider.resolve<PaymentsConfig>(this.app, raw)) ?? raw) as
+      | PaymentsConfig
+      | undefined;
+    const config = defineConfig((resolved ?? {}) as PaymentsConfig);
+    // A typo in an action name (or `consoleCommands` on a tenant) fails the boot/reload, not a refund.
+    validateConsoleCommands(config.consoleCommands, config.topology);
+    const tenant = await resolvePaymentsTenant(config, this.app.container as never);
+    return tenant.config;
+  }
+
+  /**
+   * `config/payments.ts` resolved once at boot; after a successful reload it reads the new
+   * config. Throws, naming both fixes, when a tenant field resolves from neither config nor
+   * authkit-client.
    */
   #resolvedConfig(): Promise<PaymentsConfig> {
-    this.#resolvedConfigPromise ??= resolvePaymentsTenant(
-      this.app.config.get<PaymentsConfig>('payments', {}),
-      this.app.container as never,
-    ).then((resolved) => resolved.config);
+    if (this.#config !== undefined) return Promise.resolve(this.#config);
+    this.#resolvedConfigPromise ??= this.#resolveConfig(this.#rawConfigSource()).then(
+      (config) => {
+        this.#config = config;
+        return config;
+      },
+      (error) => {
+        this.#resolvedConfigPromise = undefined;
+        throw error;
+      },
+    );
     return this.#resolvedConfigPromise;
   }
 
-  /** The control plane, built once (the webhook processor forwards through it). */
+  /** Build the manager's config-dependent options without mutating anything. */
+  async #prepareManager(config: PaymentsConfig): Promise<PreparedManager> {
+    const topology = resolveTopology(config);
+    // Build invoice providers first so drivers can resolve them from their ctx (a
+    // charge with `invoice: true|'name'` emits through the invoice provider).
+    let invoices: InvoiceManager | undefined;
+    if (config.invoice) {
+      const providers = await resolveInvoiceProviders(config.invoice);
+      invoices = new InvoiceManager(providers, config.invoice.default);
+    }
+    let tenantRuntime: TenantRuntime | undefined;
+    let hubApi: PaymentsHubApi | undefined;
+    if (topology === 'tenant') {
+      tenantRuntime = buildTenantRuntime(config);
+      hubApi = createPaymentsHubApi(
+        tenantRuntime.client,
+        () => this.#pump ?? this.#manualPump(config),
+      );
+    }
+    const drivers =
+      topology === 'tenant'
+        ? new Map<string, PaymentsDriver>(tenantRuntime?.drivers ?? new Map())
+        : await resolveDrivers(config, invoices);
+    const options: PaymentsManagerOptions = {
+      drivers,
+      ...(invoices !== undefined ? { invoices } : {}),
+      ...(config.methods !== undefined ? { methods: config.methods } : {}),
+      ...(config.default !== undefined ? { defaultName: config.default } : {}),
+      ...(config.subscriptions !== undefined ? { subscriptions: config.subscriptions } : {}),
+      ...(config.tenancy !== undefined ? { tenancy: config.tenancy } : {}),
+      ...(config.userOwnerType !== undefined ? { userOwnerType: config.userOwnerType } : {}),
+      // Lazy on purpose: this runs before the billing layer is built in `boot()`, so
+      // resolving the store here would either fail or force billing on apps that route
+      // every subscription to the gateway and never need it.
+      store: () => getBillingStore(),
+      hub: () => this.#hubApi,
+      config,
+      reload: (next?: unknown) => this.reload(next),
+    };
+    return {
+      options,
+      ...(tenantRuntime !== undefined ? { tenantRuntime } : {}),
+      ...(hubApi !== undefined ? { hubApi } : {}),
+    };
+  }
+
+  async #performReload(nextInput?: unknown): Promise<PaymentsConfig> {
+    const source = nextInput !== undefined ? nextInput : this.#rawConfigSource();
+    const config = await this.#resolveConfig(source);
+    const previous = this.#config;
+    const topology = resolveTopology(config);
+    if (previous) {
+      const previousTopology = resolveTopology(previous);
+      if (previousTopology !== topology) {
+        throw new Error(
+          `[payments] reload() cannot change topology from "${previousTopology}" to "${topology}" without a restart.`,
+        );
+      }
+      const previousRole = resolveRole(previous);
+      const role = resolveRole(config);
+      if (previousRole !== role) {
+        throw new Error(
+          `[payments] reload() cannot change billing.role from "${previousRole}" to "${role}" without a restart.`,
+        );
+      }
+      const previousBilling = previous.billing?.enabled !== false;
+      const billingEnabled = config.billing?.enabled !== false;
+      if (previousBilling !== billingEnabled) {
+        throw new Error('[payments] reload() cannot toggle billing.enabled without a restart.');
+      }
+    }
+
+    // Everything below builds into new objects. Any throw leaves the live config untouched.
+    const prepared = await this.#prepareManager(config);
+    const preparedBilling =
+      config.billing?.enabled !== false ? await this.#prepareBillingLayer(config) : undefined;
+    assertWebhookVerification(prepared.options.drivers, {
+      ...(config.allowUnverifiedWebhooks !== undefined
+        ? { allowUnverifiedWebhooks: config.allowUnverifiedWebhooks }
+        : {}),
+    });
+    let nextControlPlane: PaymentsControlPlane | undefined;
+    if (topology === 'control-plane') {
+      nextControlPlane = buildControlPlane(config, {
+        manager: () => this.app.container.make(PaymentsManager),
+        store: () => this.#store,
+        notify: async (partition) => {
+          await this.#redisServer?.notify(partition);
+        },
+        logger: { warn: (message) => void this.#warn(message) },
+      });
+    }
+
+    if (!this.#manager) {
+      // Resolved before the manager singleton was ever built (e.g. reload() before boot):
+      // keep the validated config so the upcoming build uses it.
+      this.#config = config;
+      this.#resolvedConfigPromise = Promise.resolve(config);
+      return config;
+    }
+    return this.#commitReload(config, prepared, preparedBilling, nextControlPlane);
+  }
+
+  async #commitReload(
+    config: PaymentsConfig,
+    prepared: PreparedManager,
+    preparedBilling: PreparedBilling | undefined,
+    nextControlPlane: PaymentsControlPlane | undefined,
+  ): Promise<PaymentsConfig> {
+    const previous = this.#config;
+    const topology = resolveTopology(config);
+    const role = resolveRole(config);
+    const restartRedis =
+      topology === 'control-plane' &&
+      !sameRedisConfig(previous?.controlPlane?.redis, config.controlPlane?.redis);
+
+    if (topology === 'tenant') {
+      if (this.#describeTimer) clearTimeout(this.#describeTimer);
+      this.#describeTimer = undefined;
+      if (this.#pump) {
+        const pump = this.#pump;
+        this.#pump = undefined;
+        await pump.stop().catch(() => undefined);
+      }
+    }
+    if (restartRedis && this.#redisServer) {
+      const server = this.#redisServer;
+      this.#redisServer = undefined;
+      await server.stop().catch(() => undefined);
+    }
+
+    // Build/sync the billing layer (store + processor + in-place dispatcher reload).
+    if (preparedBilling) this.#applyPreparedBilling(preparedBilling);
+
+    if (prepared.tenantRuntime) {
+      this.#tenant = prepared.tenantRuntime;
+      this.#hubApi = prepared.hubApi;
+    }
+    if (topology === 'control-plane') this.#controlPlane = nextControlPlane;
+
+    // The manager singleton stays the same; its config-dependent fields swap in place.
+    this.#manager?.applyOptions(prepared.options);
+    this.#config = config;
+    this.#resolvedConfigPromise = Promise.resolve(config);
+
+    // Post-swap side effects (they only read the new state; failures here do not revert).
+    if (preparedBilling && role !== 'api') await this.#webhook?.prepare();
+    if (topology === 'control-plane' && nextControlPlane && restartRedis) {
+      this.#startRedisHub(config, nextControlPlane);
+    }
+    if (topology === 'tenant') await this.#startTenant(config);
+    return config;
+  }
+
+  /** The control plane, built once per applied config (the processor forwards through it). */
   #controlPlaneFor(config: PaymentsConfig): PaymentsControlPlane {
     this.#controlPlane ??= buildControlPlane(config, {
       manager: () => this.app.container.make(PaymentsManager),
@@ -319,6 +538,10 @@ export default class PaymentsProvider {
 
   async #startControlPlane(config: PaymentsConfig): Promise<void> {
     const plane = this.#controlPlaneFor(config);
+    this.#startRedisHub(config, plane);
+  }
+
+  #startRedisHub(config: PaymentsConfig, plane: PaymentsControlPlane): void {
     const redis = config.controlPlane?.redis;
     if (redis && resolveRole(config) !== 'api' && !this.app.inTest && this.#serves(config)) {
       this.#redisServer = serveRedisHub((message) => plane.handle(message), {
@@ -710,12 +933,21 @@ export default class PaymentsProvider {
   }
 
   async #buildBillingLayer(config: PaymentsConfig): Promise<void> {
+    const prepared = await this.#prepareBillingLayer(config);
+    this.#applyPreparedBilling(prepared);
+  }
+
+  /**
+   * Build the billing layer for a config without touching the provider's live state: resolve
+   * the store, resolve/validate handlers and build the processor. A throw here leaves the
+   * previous billing layer untouched.
+   */
+  async #prepareBillingLayer(config: PaymentsConfig): Promise<PreparedBilling> {
     const mode = resolveDispatchMode(config);
     const role = resolveRole(config);
     assertRoleIsDispatchable(role, mode);
 
-    const store = await this.#resolveBillingStore(config);
-    this.#store = store;
+    const store = await resolveBillingStore(config);
     let handlers: Record<string, WebhookHandler> | undefined;
     if (role === 'api') {
       // The handlers run on the worker, so resolving them here would scan the folder and
@@ -748,7 +980,14 @@ export default class PaymentsProvider {
         ? { afterProcess: (event: WebhookEvent) => this.#controlPlaneFor(config).forward(event) }
         : {}),
     });
-    const dispatcher = new WebhookDispatcher({
+    return { store, processor, mode };
+  }
+
+  #dispatcherOptions(
+    processor: WebhookProcessor,
+    mode: ReturnType<typeof resolveDispatchMode>,
+  ): WebhookDispatcherOptions {
+    return {
       processor,
       mode,
       // In 'auto', durable is used only when its engine is resolvable in the app
@@ -757,14 +996,27 @@ export default class PaymentsProvider {
       // The engine itself, not just "is it there": the dispatcher has to REGISTER the
       // webhook workflow on the app's engine before it can start a run on it.
       durableEngine: () => this.#resolveDurableEngine(),
-    });
-    this.#webhook = dispatcher;
-    // Published so tests can reach it: `flushWebhooks()` from
-    // `@adonis-agora/payments/testing` awaits the in-flight processing that durable mode
-    // deliberately does not await. Bound in the container too, for an app that prefers
-    // `@inject()` over the service accessor.
-    setWebhookDispatcher(dispatcher);
-    this.app.container.singleton(WebhookDispatcher, () => dispatcher);
+    };
+  }
+
+  /** Publish one prepared billing layer, reloading the dispatcher in place when one exists. */
+  #applyPreparedBilling(prepared: PreparedBilling): void {
+    const options = this.#dispatcherOptions(prepared.processor, prepared.mode);
+    if (this.#webhook) {
+      this.#webhook.reload(options);
+    } else {
+      const dispatcher = new WebhookDispatcher(options);
+      this.#webhook = dispatcher;
+      // Published so tests can reach it: `flushWebhooks()` from
+      // `@adonis-agora/payments/testing` awaits the in-flight processing that durable mode
+      // deliberately does not await. Bound in the container too, for an app that prefers
+      // `@inject()` over the service accessor.
+      setWebhookDispatcher(dispatcher);
+      this.app.container.singleton(WebhookDispatcher, () => dispatcher);
+    }
+    this.#processor = prepared.processor;
+    this.#store = prepared.store;
+    this.#bindBillingStore(prepared.store);
   }
 
   /**
@@ -782,15 +1034,12 @@ export default class PaymentsProvider {
    * The Lucid class binding stays alongside it, so `@inject() constructor(store:
    * LucidBillingStore)` keeps working for the default case.
    */
-  async #resolveBillingStore(config: PaymentsConfig): Promise<BillingStore> {
-    const store = await resolveBillingStore(config);
-
+  #bindBillingStore(store: BillingStore): void {
     setBillingStore(store);
     this.app.container.singleton('payments.billingStore', () => store);
     if (isInjectableAsLucid(store)) {
       this.app.container.singleton(LucidBillingStore, () => store);
     }
-    return store;
   }
 
   /**
@@ -1054,6 +1303,23 @@ export async function handleWebhookDelivery(
       return ctx.response.status(400).json({ error: message });
     }
   });
+}
+
+type RedisServerConfig = NonNullable<NonNullable<PaymentsConfig['controlPlane']>['redis']>;
+
+/** Whether a reload changed the control plane's Redis transport wiring (avoid needless restarts). */
+function sameRedisConfig(
+  a: RedisServerConfig | undefined,
+  b: RedisServerConfig | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.connection === b.connection &&
+    a.writer === b.writer &&
+    a.prefix === b.prefix &&
+    a.blockSeconds === b.blockSeconds
+  );
 }
 
 /**

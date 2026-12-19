@@ -142,6 +142,22 @@ export class WebhookDispatcher {
   }
 
   /**
+   * Swap the config-dependent pieces in place (live reload): the processor/store/handlers,
+   * dispatch mode and retry settings. The dispatcher instance, its durable workflow registration
+   * and in-flight work are kept. Work already running finishes on the processor it started on;
+   * new deliveries use the new one.
+   */
+  reload(options: WebhookDispatcherOptions): void {
+    this.#processor = options.processor;
+    this.#mode = options.mode ?? 'auto';
+    this.#maxAttempts = options.retries?.max ?? 5;
+    this.#baseDelayMs = options.retries?.baseDelayMs ?? 500;
+    this.#maxDelayMs = options.retries?.maxDelayMs ?? 30_000;
+    this.#durableAvailable = options.durableAvailable;
+    this.#durableEngine = options.durableEngine;
+  }
+
+  /**
    * Dispatch a webhook event for processing. Resolves once the event is accepted (durable)
    * or fully processed (in-process).
    */
@@ -294,13 +310,12 @@ export class WebhookDispatcher {
    */
   #registerWorkflow(engine: DurableEngineLike): void {
     if (this.#registered) return;
-    const processor = this.#processor;
     engine.register(
       WEBHOOK_WORKFLOW_NAME,
       WEBHOOK_WORKFLOW_VERSION,
       async (_ctx: unknown, input: never) => {
         this.#accepted = Math.max(0, this.#accepted - 1);
-        await this.#track(processor.process((input as { event: WebhookEvent }).event));
+        await this.#track(this.#processor.process((input as { event: WebhookEvent }).event));
       },
       { origin: PACKAGE_ORIGIN },
     );

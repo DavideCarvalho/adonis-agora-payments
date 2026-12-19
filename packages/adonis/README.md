@@ -57,6 +57,52 @@ const payment = await payments.driver('pix').charge({
 // payment.pixCode → the copy-paste BR code to show the customer
 ```
 
+## Live reload (config providers)
+
+`config/payments.ts` can stay a plain `defineConfig({...})` object, or export a
+`configProvider` from `@adonisjs/core` when values come from a config server or
+`@adonis-agora/config`:
+
+```ts title="config/payments.ts"
+import { configProvider } from '@adonisjs/core'
+import config from '@adonis-agora/config/services/main'
+import { defineConfig, payments } from '@adonis-agora/payments'
+
+export default configProvider.create(async () =>
+  defineConfig({
+    default: 'asaas',
+    providers: {
+      asaas: payments.asaas({
+        apiKey: config.payments.asaas.apiKey,
+        webhookToken: config.payments.asaas.webhookToken,
+      }),
+    },
+    methods: { pix: 'asaas', credit_card: 'asaas' },
+  })
+)
+```
+
+Wire the reload callback where the app starts (for example a preloaded `start/payments.ts`):
+
+```ts title="start/payments.ts"
+import config from '@adonis-agora/config/services/main'
+import { getPayments } from '@adonis-agora/payments/services/main'
+
+config.onChange('payments.*', () => getPayments().reload())
+```
+
+`getPayments().reload()` (also `payments.reload()` from
+`@adonis-agora/payments/services/payments`, `PaymentsProvider.reload()`, or
+`reload(nextConfig)` with a config passed directly) re-resolves the stored source, runs
+`defineConfig`/validation, rebuilds config-dependent drivers, invoice providers and the
+billing/webhook layer before swapping atomically. The same `PaymentsManager` singleton is
+kept, so code holding it sees the new config. If resolution, validation or a factory throws,
+the promise rejects and the previous config, drivers and store keep working. In-flight
+requests and webhook work finish on the config they started with. Structural changes such as
+`topology`, `billing.role`, `billing.enabled`, mounted route paths and the federated
+`consoleCommands` channel still need a restart; `reload()` refuses those changes with the
+previous config preserved.
+
 ## Documentation
 
 Gateways, webhooks, subscriptions and billing, invoices, testing and production notes:

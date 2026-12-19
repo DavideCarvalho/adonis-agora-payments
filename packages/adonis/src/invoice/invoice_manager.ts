@@ -4,14 +4,16 @@ import type { InvoiceProvider } from './invoice_provider.js';
 /** Resolves named invoice providers from config, mirroring the payment providers map. */
 export class InvoiceManager {
   #providers: Map<string, InvoiceProvider>;
+  #defaultName: string | undefined;
 
-  constructor(providers: Map<string, InvoiceProvider>) {
+  constructor(providers: Map<string, InvoiceProvider>, defaultName?: string) {
     this.#providers = providers;
+    this.#defaultName = defaultName;
   }
 
   /** Resolve a provider by name. Falls back to the configured default when `name` is omitted. */
   provider(name?: string): InvoiceProvider {
-    const resolved = name ?? this.#defaultName;
+    const resolved = name ?? this.#defaultNameOrFirst();
     const driver = this.#providers.get(resolved);
     if (!driver) {
       throw new Error(
@@ -22,7 +24,8 @@ export class InvoiceManager {
     return driver;
   }
 
-  get #defaultName(): string {
+  #defaultNameOrFirst(): string {
+    if (this.#defaultName !== undefined) return this.#defaultName;
     const names = [...this.#providers.keys()];
     if (names.length === 0) {
       throw new Error(

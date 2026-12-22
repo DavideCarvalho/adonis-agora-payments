@@ -98,6 +98,36 @@ export interface BillingDatabaseOptions {
   schema?: string | undefined;
 }
 
+/**
+ * Tunables for the 2.x read-through cache in {@link LucidBillingStore}.
+ *
+ * Reads (lists, counts, aggregates, point lookups) are cached per store instance for `ttlMs`
+ * and every write through the same store clears the cache. Writes from another process or
+ * connection are not seen until the entry expires; call {@link LucidBillingStore.clearCache}
+ * or pass `cache: false` when that matters. Returned values are shared cached objects — treat
+ * them as read-only.
+ */
+export interface BillingReadCacheOptions {
+  /** How long a cached read may be served, in milliseconds. Default 5000. */
+  ttlMs?: number;
+  /** Maximum cached reads before the least-recently-used one is evicted. Default 500. */
+  maxEntries?: number;
+}
+
+/** Stable, type-tagged serialization of cache arguments (Dates included, object keys sorted). */
+function cachePart(value: unknown): string {
+  if (value === undefined) return 'u';
+  if (value === null) return 'n';
+  if (value instanceof Date) return `d${value.getTime()}`;
+  if (Array.isArray(value)) return `[${value.map(cachePart).join(',')}]`;
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys.map((key) => `${key}:${cachePart(record[key])}`).join(',')}}`;
+  }
+  return `${typeof value}:${String(value)}`;
+}
+
 /** A billing model class, as far as {@link bindModel} needs one. */
 interface BindableModel {
   table: string;
@@ -422,9 +452,18 @@ export class LucidBillingStore
   /** The one-shot "can this connection hold `schema`?" answer. See {@link LucidBillingStore.#ready}. */
   #dialectChecked = false;
 
+  /** 2.x read-through cache for list/count/aggregate/point reads. See {@link BillingReadCacheOptions}. */
+  #readCache = new Map<string, { value: Promise<unknown>; expiresAt: number }>();
+  #cacheEnabled = true;
+  #cacheTtlMs = 5000;
+  #cacheMaxEntries = 500;
+
   constructor(
     models: BillingModels = {},
-    options: { autoCreateSchema?: boolean } & BillingDatabaseOptions = {},
+    options: {
+      autoCreateSchema?: boolean;
+      cache?: boolean | BillingReadCacheOptions;
+    } & BillingDatabaseOptions = {},
   ) {
     if (options.schema !== undefined) assertBillingSchemaName(options.schema);
     this.database = Object.freeze({
@@ -433,6 +472,14 @@ export class LucidBillingStore
     });
     const db = this.database;
     this.#autoCreateSchema = options.autoCreateSchema !== false;
+    const cache = options.cache ?? true;
+    this.#cacheEnabled = cache !== false;
+    this.#cacheTtlMs =
+      typeof cache === 'object' && cache.ttlMs !== undefined ? Math.max(0, cache.ttlMs) : 5000;
+    this.#cacheMaxEntries =
+      typeof cache === 'object' && cache.maxEntries !== undefined
+        ? Math.max(1, Math.floor(cache.maxEntries))
+        : 500;
     this.#customerModel = bindModel(
       (models.customerModel ?? DefaultCustomer) as typeof DefaultCustomer,
       db,
@@ -467,7 +514,48 @@ export class LucidBillingStore
     registerBillingSchemaCache(() => {
       this.#schemaReady = undefined;
       this.#columnCache.clear();
+      this.#readCache.clear();
     });
+  }
+
+  /** Drop every cached read (use after out-of-band writes when the cache is enabled). */
+  clearCache(): void {
+    this.#readCache.clear();
+  }
+
+  /** Invalidate the read cache after a write through this store. */
+  #invalidate(): void {
+    this.#readCache.clear();
+  }
+
+  /**
+   * Run a read through the cache: one in-flight promise per key (concurrent identical reads
+   * coalesce), served for `ttlMs`, evicted LRU past `maxEntries`, never caching a rejection.
+   */
+  #cached<T>(method: string, args: unknown[], run: () => Promise<T>): Promise<T> {
+    if (!this.#cacheEnabled) return run();
+    const key = `${method}:${cachePart(args)}`;
+    const now = Date.now();
+    const existing = this.#readCache.get(key);
+    if (existing !== undefined) {
+      if (existing.expiresAt > now) {
+        this.#readCache.delete(key);
+        this.#readCache.set(key, existing);
+        return existing.value as Promise<T>;
+      }
+      this.#readCache.delete(key);
+    }
+    const value = run();
+    this.#readCache.set(key, { value, expiresAt: now + this.#cacheTtlMs });
+    value.catch(() => {
+      if (this.#readCache.get(key)?.value === value) this.#readCache.delete(key);
+    });
+    while (this.#readCache.size > this.#cacheMaxEntries) {
+      const oldest = this.#readCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.#readCache.delete(oldest);
+    }
+    return value;
   }
 
   /**
@@ -731,6 +819,7 @@ export class LucidBillingStore
     metadata?: Record<string, unknown>;
   }): Promise<CustomerInstance> {
     await this.#ready();
+    this.#invalidate();
     const existing = await this.findCustomerByGatewayId(customer.gatewayId);
     const row = (existing ?? new this.#customerModel()) as CustomerInstance;
     row.gatewayId = customer.gatewayId;
@@ -745,12 +834,15 @@ export class LucidBillingStore
     if (customer.taxId !== undefined) row.taxId = customer.taxId;
     if (customer.metadata !== undefined) row.metadata = customer.metadata;
     await row.save();
+    this.#invalidate();
     return row;
   }
 
   async findCustomerByGatewayId(gatewayId: string): Promise<CustomerInstance | null> {
-    await this.#ready();
-    return (await this.#customerModel.findBy('gateway_id', gatewayId)) as CustomerInstance | null;
+    return this.#cached('findCustomerByGatewayId', [gatewayId], async () => {
+      await this.#ready();
+      return (await this.#customerModel.findBy('gateway_id', gatewayId)) as CustomerInstance | null;
+    });
   }
 
   async findCustomerByOwner(
@@ -758,13 +850,15 @@ export class LucidBillingStore
     ownerId: string,
     provider: string,
   ): Promise<CustomerInstance | null> {
-    await this.#ready();
-    return (await this.#customerModel
-      .query()
-      .where('owner_type', ownerType)
-      .where('owner_id', ownerId)
-      .where('provider', provider)
-      .first()) as CustomerInstance | null;
+    return this.#cached('findCustomerByOwner', [ownerType, ownerId, provider], async () => {
+      await this.#ready();
+      return (await this.#customerModel
+        .query()
+        .where('owner_type', ownerType)
+        .where('owner_id', ownerId)
+        .where('provider', provider)
+        .first()) as CustomerInstance | null;
+    });
   }
 
   /**
@@ -796,18 +890,25 @@ export class LucidBillingStore
   }
 
   async listCustomers(query: CustomerListQuery): Promise<CustomerListItem[]> {
-    await this.#ready();
-    const builder = this.#customerModel.query().orderBy('created_at', 'desc').orderBy('id', 'desc');
-    this.#applyCustomerFilters(builder, query);
-    const rows = (await this.#page(builder, query)) as CustomerInstance[];
-    return rows.map(customerItem);
+    return this.#cached('listCustomers', [query], async () => {
+      await this.#ready();
+      const builder = this.#customerModel
+        .query()
+        .orderBy('created_at', 'desc')
+        .orderBy('id', 'desc');
+      this.#applyCustomerFilters(builder, query);
+      const rows = (await this.#page(builder, query)) as CustomerInstance[];
+      return rows.map(customerItem);
+    });
   }
 
   async countCustomers(query: CustomerCountQuery): Promise<number> {
-    await this.#ready();
-    const builder = this.#customerModel.query().count('* as total').pojo();
-    this.#applyCustomerFilters(builder, query);
-    return toCount(await builder);
+    return this.#cached('countCustomers', [query], async () => {
+      await this.#ready();
+      const builder = this.#customerModel.query().count('* as total').pojo();
+      this.#applyCustomerFilters(builder, query);
+      return toCount(await builder);
+    });
   }
 
   /** The customer filters, applied identically by the list and the count. */
@@ -821,14 +922,16 @@ export class LucidBillingStore
   }
 
   async listCustomersByGatewayIds(gatewayIds: readonly string[]): Promise<CustomerListItem[]> {
-    await this.#ready();
-    // No ids means no query. `whereIn('gateway_id', [])` is a guaranteed-empty scan on some
-    // dialects and a syntax error on others; either way it is a round trip for a known answer.
-    if (gatewayIds.length === 0) return [];
-    const rows = (await this.#customerModel
-      .query()
-      .whereIn('gateway_id', [...new Set(gatewayIds)])) as CustomerInstance[];
-    return rows.map(customerItem);
+    return this.#cached('listCustomersByGatewayIds', [gatewayIds], async () => {
+      await this.#ready();
+      // No ids means no query. `whereIn('gateway_id', [])` is a guaranteed-empty scan on some
+      // dialects and a syntax error on others; either way it is a round trip for a known answer.
+      if (gatewayIds.length === 0) return [];
+      const rows = (await this.#customerModel
+        .query()
+        .whereIn('gateway_id', [...new Set(gatewayIds)])) as CustomerInstance[];
+      return rows.map(customerItem);
+    });
   }
 
   /*
@@ -844,6 +947,7 @@ export class LucidBillingStore
     sub: Parameters<BillingStore['saveSubscription']>[0],
   ): Promise<SubscriptionInstance> {
     await this.#ready();
+    this.#invalidate();
     const handoff = prefetchedRow<SubscriptionInstance>(sub, PREFETCHED_SUBSCRIPTION);
     const existing =
       handoff instanceof this.#subscriptionModel
@@ -878,11 +982,13 @@ export class LucidBillingStore
     if (sub.externalReference !== undefined) row.externalReference = sub.externalReference;
     row.payload = sub.payload ?? {};
     await row.save();
+    this.#invalidate();
     return row;
   }
 
   async createManagedSubscription(sub: ManagedSubscriptionInput): Promise<SubscriptionInstance> {
     await this.#ready();
+    this.#invalidate();
     const row = new this.#subscriptionModel() as SubscriptionInstance;
     // No `gatewayId`: nothing was created at the gateway. It stays null, which is why the
     // column is nullable and `findSubscriptionByGatewayId` can never reach this row.
@@ -905,12 +1011,15 @@ export class LucidBillingStore
     row.paymentMethodId = sub.paymentMethodId ?? null;
     row.payload = sub.payload ?? {};
     await row.save();
+    this.#invalidate();
     return row;
   }
 
   async findSubscriptionById(id: string): Promise<SubscriptionInstance | null> {
-    await this.#ready();
-    return (await this.#subscriptionModel.find(id)) as SubscriptionInstance | null;
+    return this.#cached('findSubscriptionById', [id], async () => {
+      await this.#ready();
+      return (await this.#subscriptionModel.find(id)) as SubscriptionInstance | null;
+    });
   }
 
   async updateManagedSubscription(
@@ -918,6 +1027,7 @@ export class LucidBillingStore
     patch: ManagedSubscriptionPatch,
   ): Promise<SubscriptionInstance | null> {
     await this.#ready();
+    this.#invalidate();
     const row = (await this.#subscriptionModel.find(id)) as SubscriptionInstance | null;
     if (row === null) return null;
 
@@ -954,55 +1064,60 @@ export class LucidBillingStore
       row.renewalFailureCount = patch.renewalFailureCount;
     }
     await row.save();
+    this.#invalidate();
     return row;
   }
 
   async listDueManagedSubscriptions(now: Date, limit: number): Promise<SubscriptionInstance[]> {
-    await this.#ready();
-    return (await this.#subscriptionModel
-      .query()
-      .where('managed', true)
-      .where('status', 'active')
-      .whereNotNull('next_charge_at')
-      .where('next_charge_at', '<=', DateTime.fromJSDate(now).toSQL() ?? now.toISOString())
-      .orderBy('next_charge_at', 'asc')
-      .limit(limit)) as SubscriptionInstance[];
+    return this.#cached('listDueManagedSubscriptions', [now, limit], async () => {
+      await this.#ready();
+      return (await this.#subscriptionModel
+        .query()
+        .where('managed', true)
+        .where('status', 'active')
+        .whereNotNull('next_charge_at')
+        .where('next_charge_at', '<=', DateTime.fromJSDate(now).toSQL() ?? now.toISOString())
+        .orderBy('next_charge_at', 'asc')
+        .limit(limit)) as SubscriptionInstance[];
+    });
   }
 
   async listSubscriptions(query: SubscriptionListQuery): Promise<SubscriptionListItem[]> {
-    await this.#ready();
-    const builder = this.#subscriptionModel
-      .query()
-      .orderBy('created_at', 'desc')
-      .orderBy('id', 'desc');
-    this.#applySubscriptionFilters(builder, query);
-    const rows = (await this.#page(builder, query)) as SubscriptionInstance[];
-    return rows.map((row) => ({
-      id: String(row.id),
-      gatewayId: row.gatewayId,
-      provider: row.provider,
-      status: row.status,
-      planId: row.planId,
-      customerId: row.customerId ?? null,
-      externalReference: row.externalReference ?? null,
-      trialEndsAt: toDate(row.trialEndsAt),
-      endsAt: toDate(row.endsAt),
-      createdAt: toDate(row.createdAt),
-      updatedAt: toDate(row.updatedAt),
-      // Sem estes campos o console não sabe dizer quanto uma assinatura GERENCIADA cobra nem
-      // quando vem a próxima — e numa linha gerenciada não há `gatewayId` para abrir no painel
-      // do gateway e descobrir. Era a lista inteira mostrando um id nulo e nada mais.
-      managed: row.managed === true,
-      amount: row.amount ?? null,
-      currency: row.currency ?? null,
-      cycle: row.cycle ?? null,
-      currentPeriodEnd: toDate(row.currentPeriodEnd),
-      nextChargeAt: toDate(row.nextChargeAt),
-      cancelAtPeriodEnd: row.cancelAtPeriodEnd === true,
-      lastRenewalError: row.lastRenewalError ?? null,
-      lastRenewalAttemptAt: toDate(row.lastRenewalAttemptAt),
-      renewalFailureCount: row.renewalFailureCount ?? 0,
-    }));
+    return this.#cached('listSubscriptions', [query], async () => {
+      await this.#ready();
+      const builder = this.#subscriptionModel
+        .query()
+        .orderBy('created_at', 'desc')
+        .orderBy('id', 'desc');
+      this.#applySubscriptionFilters(builder, query);
+      const rows = (await this.#page(builder, query)) as SubscriptionInstance[];
+      return rows.map((row) => ({
+        id: String(row.id),
+        gatewayId: row.gatewayId,
+        provider: row.provider,
+        status: row.status,
+        planId: row.planId,
+        customerId: row.customerId ?? null,
+        externalReference: row.externalReference ?? null,
+        trialEndsAt: toDate(row.trialEndsAt),
+        endsAt: toDate(row.endsAt),
+        createdAt: toDate(row.createdAt),
+        updatedAt: toDate(row.updatedAt),
+        // Sem estes campos o console não sabe dizer quanto uma assinatura GERENCIADA cobra nem
+        // quando vem a próxima — e numa linha gerenciada não há `gatewayId` para abrir no painel
+        // do gateway e descobrir. Era a lista inteira mostrando um id nulo e nada mais.
+        managed: row.managed === true,
+        amount: row.amount ?? null,
+        currency: row.currency ?? null,
+        cycle: row.cycle ?? null,
+        currentPeriodEnd: toDate(row.currentPeriodEnd),
+        nextChargeAt: toDate(row.nextChargeAt),
+        cancelAtPeriodEnd: row.cancelAtPeriodEnd === true,
+        lastRenewalError: row.lastRenewalError ?? null,
+        lastRenewalAttemptAt: toDate(row.lastRenewalAttemptAt),
+        renewalFailureCount: row.renewalFailureCount ?? 0,
+      }));
+    });
   }
 
   /** The filters `listSubscriptions`, `countSubscriptions` and `subscriptionAmountByCycle` share. */
@@ -1031,44 +1146,50 @@ export class LucidBillingStore
   }
 
   async countSubscriptions(query: SubscriptionCountQuery): Promise<number> {
-    await this.#ready();
-    const builder = this.#subscriptionModel.query().count('* as total').pojo();
-    this.#applySubscriptionFilters(builder as unknown as SubscriptionQuery, query);
-    return toCount(await builder);
+    return this.#cached('countSubscriptions', [query], async () => {
+      await this.#ready();
+      const builder = this.#subscriptionModel.query().count('* as total').pojo();
+      this.#applySubscriptionFilters(builder as unknown as SubscriptionQuery, query);
+      return toCount(await builder);
+    });
   }
 
   async subscriptionAmountByCycle(
     query: BillingCountQuery & OwnerScoped,
   ): Promise<SubscriptionCycleTotal[]> {
-    await this.#ready();
-    const builder = this.#subscriptionModel
-      .query()
-      .select('cycle')
-      .sum('amount as total')
-      .count('* as count')
-      .groupBy('cycle')
-      .pojo();
-    this.#applySubscriptionFilters(builder as unknown as SubscriptionQuery, query);
-    const rows = (await builder) as unknown as {
-      cycle: string | null;
-      total: string | number | null;
-      count: string | number | null;
-    }[];
-    return rows
-      .filter((row): row is typeof row & { cycle: string } => typeof row.cycle === 'string')
-      .map((row) => ({
-        cycle: row.cycle,
-        // `SUM` de BIGINT volta como STRING no node-postgres, pela mesma razão que `amount`
-        // volta: acima de 2^53 a precisão se perderia em silêncio.
-        total: Number(row.total ?? 0),
-        count: Number(row.count ?? 0),
-      }));
+    return this.#cached('subscriptionAmountByCycle', [query], async () => {
+      await this.#ready();
+      const builder = this.#subscriptionModel
+        .query()
+        .select('cycle')
+        .sum('amount as total')
+        .count('* as count')
+        .groupBy('cycle')
+        .pojo();
+      this.#applySubscriptionFilters(builder as unknown as SubscriptionQuery, query);
+      const rows = (await builder) as unknown as {
+        cycle: string | null;
+        total: string | number | null;
+        count: string | number | null;
+      }[];
+      return rows
+        .filter((row): row is typeof row & { cycle: string } => typeof row.cycle === 'string')
+        .map((row) => ({
+          cycle: row.cycle,
+          // `SUM` de BIGINT volta como STRING no node-postgres, pela mesma razão que `amount`
+          // volta: acima de 2^53 a precisão se perderia em silêncio.
+          total: Number(row.total ?? 0),
+          count: Number(row.count ?? 0),
+        }));
+    });
   }
 
   async findSubscriptionByGatewayId(gatewayId: string): Promise<SubscriptionInstance | null> {
-    await this.#ready();
-    const row = await this.#subscriptionModel.findBy('gateway_id', gatewayId);
-    return row as SubscriptionInstance | null;
+    return this.#cached('findSubscriptionByGatewayId', [gatewayId], async () => {
+      await this.#ready();
+      const row = await this.#subscriptionModel.findBy('gateway_id', gatewayId);
+      return row as SubscriptionInstance | null;
+    });
   }
 
   async savePayment(payment: {
@@ -1085,6 +1206,7 @@ export class LucidBillingStore
     payload?: Record<string, unknown>;
   }): Promise<PaymentInstance> {
     await this.#ready();
+    this.#invalidate();
     const handoff = prefetchedRow<PaymentInstance>(payment, PREFETCHED_PAYMENT);
     const existing =
       handoff instanceof this.#paymentModel
@@ -1129,65 +1251,77 @@ export class LucidBillingStore
     }
     row.payload = payment.payload ?? {};
     await row.save();
+    this.#invalidate();
     return row;
   }
 
   async findPaymentByGatewayId(gatewayId: string): Promise<PaymentInstance | null> {
-    await this.#ready();
-    const row = await this.#paymentModel.findBy('gateway_id', gatewayId);
-    return row as PaymentInstance | null;
+    return this.#cached('findPaymentByGatewayId', [gatewayId], async () => {
+      await this.#ready();
+      const row = await this.#paymentModel.findBy('gateway_id', gatewayId);
+      return row as PaymentInstance | null;
+    });
   }
 
   async findPaymentByExternalReference(reference: string): Promise<PaymentInstance | null> {
-    await this.#ready();
-    // An install that has not run an earlier schema has no column to match on,
-    // and every row it holds would answer `null` anyway — so say `null` instead of raising
-    // `column "external_reference" does not exist` at a browser that is merely polling.
-    if (!(await this.#hasColumn(this.#paymentModel, 'external_reference'))) return null;
-    // Newest first: nothing stops an app reusing a reference across retries, and the row an
-    // operator (or a polling checkout page) means is the most recent one.
-    const row = await this.#paymentModel
-      .query()
-      .where('external_reference', reference)
-      .orderBy('created_at', 'desc')
-      .first();
-    return row as PaymentInstance | null;
+    return this.#cached('findPaymentByExternalReference', [reference], async () => {
+      await this.#ready();
+      // An install that has not run an earlier schema has no column to match on,
+      // and every row it holds would answer `null` anyway — so say `null` instead of raising
+      // `column "external_reference" does not exist` at a browser that is merely polling.
+      if (!(await this.#hasColumn(this.#paymentModel, 'external_reference'))) return null;
+      // Newest first: nothing stops an app reusing a reference across retries, and the row an
+      // operator (or a polling checkout page) means is the most recent one.
+      const row = await this.#paymentModel
+        .query()
+        .where('external_reference', reference)
+        .orderBy('created_at', 'desc')
+        .first();
+      return row as PaymentInstance | null;
+    });
   }
 
   async listPayments(query: PaymentListQuery): Promise<PaymentListItem[]> {
-    await this.#ready();
-    const builder = this.#paymentModel.query().orderBy('created_at', 'desc').orderBy('id', 'desc');
-    if (!(await this.#applyPaymentFilters(builder, query))) return [];
-    const rows = (await this.#page(builder, query)) as PaymentInstance[];
-    return rows.map((row) => ({
-      id: String(row.id),
-      gatewayId: row.gatewayId,
-      provider: row.provider,
-      status: row.status,
-      amount: Number(row.amount),
-      currency: row.currency,
-      customerId: row.customerId ?? null,
-      subscriptionId: row.subscriptionId ?? null,
-      externalReference: row.externalReference ?? null,
-      // `bigint` arrives as a STRING on Postgres, and `undefined` on an install whose table
-      // predates the column — both normalize to the same honest answer.
-      refundedAmount:
-        row.refundedAmount === null || row.refundedAmount === undefined
-          ? null
-          : Number(row.refundedAmount),
-      paidAt: toDate(row.paidAt),
-      createdAt: toDate(row.createdAt),
-      updatedAt: toDate(row.updatedAt),
-    }));
+    return this.#cached('listPayments', [query], async () => {
+      await this.#ready();
+      const builder = this.#paymentModel
+        .query()
+        .orderBy('created_at', 'desc')
+        .orderBy('id', 'desc');
+      if (!(await this.#applyPaymentFilters(builder, query))) return [];
+      const rows = (await this.#page(builder, query)) as PaymentInstance[];
+      return rows.map((row) => ({
+        id: String(row.id),
+        gatewayId: row.gatewayId,
+        provider: row.provider,
+        status: row.status,
+        amount: Number(row.amount),
+        currency: row.currency,
+        customerId: row.customerId ?? null,
+        subscriptionId: row.subscriptionId ?? null,
+        externalReference: row.externalReference ?? null,
+        // `bigint` arrives as a STRING on Postgres, and `undefined` on an install whose table
+        // predates the column — both normalize to the same honest answer.
+        refundedAmount:
+          row.refundedAmount === null || row.refundedAmount === undefined
+            ? null
+            : Number(row.refundedAmount),
+        paidAt: toDate(row.paidAt),
+        createdAt: toDate(row.createdAt),
+        updatedAt: toDate(row.updatedAt),
+      }));
+    });
   }
 
   async countPayments(query: PaymentCountQuery): Promise<number> {
-    await this.#ready();
-    const builder = this.#paymentModel.query().count('* as total').pojo();
-    if (!(await this.#applyPaymentFilters(builder, query))) return 0;
-    if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
-    if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
-    return toCount(await builder);
+    return this.#cached('countPayments', [query], async () => {
+      await this.#ready();
+      const builder = this.#paymentModel.query().count('* as total').pojo();
+      if (!(await this.#applyPaymentFilters(builder, query))) return 0;
+      if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
+      if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
+      return toCount(await builder);
+    });
   }
 
   /**
@@ -1228,6 +1362,7 @@ export class LucidBillingStore
     payload?: Record<string, unknown>;
   }): Promise<DisputeInstance | null> {
     await this.#ready();
+    this.#invalidate();
     if (!(await this.#hasDisputesTable())) return null;
     const handoff = prefetchedRow<DisputeInstance>(dispute, PREFETCHED_DISPUTE);
     const existing =
@@ -1271,44 +1406,56 @@ export class LucidBillingStore
     }
     if (dispute.payload !== undefined) row.payload = dispute.payload;
     await row.save();
+    this.#invalidate();
     return row;
   }
 
   async findDisputeByGatewayId(gatewayId: string): Promise<DisputeInstance | null> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return null;
-    return (await this.#disputeModel.findBy('gateway_id', gatewayId)) as DisputeInstance | null;
+    return this.#cached('findDisputeByGatewayId', [gatewayId], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return null;
+      return (await this.#disputeModel.findBy('gateway_id', gatewayId)) as DisputeInstance | null;
+    });
   }
 
   async findOpenDisputeByPayment(paymentGatewayId: string): Promise<DisputeInstance | null> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return null;
-    const row = await this.#disputeModel
-      .query()
-      .where('payment_gateway_id', paymentGatewayId)
-      .whereIn('status', [...OPEN_DISPUTE_STATUSES])
-      .orderBy('created_at', 'desc')
-      .first();
-    return row as DisputeInstance | null;
+    return this.#cached('findOpenDisputeByPayment', [paymentGatewayId], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return null;
+      const row = await this.#disputeModel
+        .query()
+        .where('payment_gateway_id', paymentGatewayId)
+        .whereIn('status', [...OPEN_DISPUTE_STATUSES])
+        .orderBy('created_at', 'desc')
+        .first();
+      return row as DisputeInstance | null;
+    });
   }
 
   async listDisputes(query: DisputeListQuery): Promise<DisputeListItem[]> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return [];
-    const builder = this.#disputeModel.query().orderBy('created_at', 'desc').orderBy('id', 'desc');
-    this.#applyDisputeFilters(builder, query);
-    const rows = (await this.#page(builder, query)) as DisputeInstance[];
-    return rows.map(disputeItem);
+    return this.#cached('listDisputes', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return [];
+      const builder = this.#disputeModel
+        .query()
+        .orderBy('created_at', 'desc')
+        .orderBy('id', 'desc');
+      this.#applyDisputeFilters(builder, query);
+      const rows = (await this.#page(builder, query)) as DisputeInstance[];
+      return rows.map(disputeItem);
+    });
   }
 
   async countDisputes(query: DisputeCountQuery): Promise<number> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return 0;
-    const builder = this.#disputeModel.query().count('* as total').pojo();
-    this.#applyDisputeFilters(builder, query);
-    if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
-    if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
-    return toCount(await builder);
+    return this.#cached('countDisputes', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return 0;
+      const builder = this.#disputeModel.query().count('* as total').pojo();
+      this.#applyDisputeFilters(builder, query);
+      if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
+      if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
+      return toCount(await builder);
+    });
   }
   /** The dispute filters, applied identically by the list and the count. */
   #applyDisputeFilters(builder: unknown, query: Omit<DisputeListQuery, 'page' | 'size'>): void {
@@ -1320,72 +1467,80 @@ export class LucidBillingStore
   }
 
   async listDisputesDueWithin(query: DisputeDeadlineQuery): Promise<DisputeListItem[]> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return [];
-    const builder = this.#disputeModel
-      .query()
-      .whereIn('status', [...OPEN_DISPUTE_STATUSES])
-      // Explicit, though `<=` would already exclude NULLs: a gateway that sent no deadline
-      // gives nothing to be late for, and the reader should not have to know SQL's NULL rules
-      // to be sure of that.
-      .whereNotNull('evidence_due_by')
-      .where('evidence_due_by', '<=', deadlineCutoff(query))
-      // Soonest first — the priority order, not the arrival order. The only list in this store
-      // that is not newest-first.
-      .orderBy('evidence_due_by', 'asc');
-    if (query.provider !== undefined) builder.where('provider', query.provider);
-    this.#scopeDisputes(builder, query.owners);
-    const rows = (await builder
-      .limit(clampSize(query.size))
-      .offset(listOffset(query.page, query.size))) as DisputeInstance[];
-    return rows.map(disputeItem);
+    return this.#cached('listDisputesDueWithin', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return [];
+      const builder = this.#disputeModel
+        .query()
+        .whereIn('status', [...OPEN_DISPUTE_STATUSES])
+        // Explicit, though `<=` would already exclude NULLs: a gateway that sent no deadline
+        // gives nothing to be late for, and the reader should not have to know SQL's NULL rules
+        // to be sure of that.
+        .whereNotNull('evidence_due_by')
+        .where('evidence_due_by', '<=', deadlineCutoff(query))
+        // Soonest first — the priority order, not the arrival order. The only list in this store
+        // that is not newest-first.
+        .orderBy('evidence_due_by', 'asc');
+      if (query.provider !== undefined) builder.where('provider', query.provider);
+      this.#scopeDisputes(builder, query.owners);
+      const rows = (await builder
+        .limit(clampSize(query.size))
+        .offset(listOffset(query.page, query.size))) as DisputeInstance[];
+      return rows.map(disputeItem);
+    });
   }
 
   async countDisputesDueWithin(
     query: Omit<DisputeDeadlineQuery, 'page' | 'size'>,
   ): Promise<number> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return 0;
-    const builder = this.#disputeModel
-      .query()
-      .whereIn('status', [...OPEN_DISPUTE_STATUSES])
-      .whereNotNull('evidence_due_by')
-      .where('evidence_due_by', '<=', deadlineCutoff(query))
-      .count('* as total')
-      .pojo();
-    if (query.provider !== undefined) builder.where('provider', query.provider);
-    this.#scopeDisputes(builder, query.owners);
-    return toCount(await builder);
+    return this.#cached('countDisputesDueWithin', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return 0;
+      const builder = this.#disputeModel
+        .query()
+        .whereIn('status', [...OPEN_DISPUTE_STATUSES])
+        .whereNotNull('evidence_due_by')
+        .where('evidence_due_by', '<=', deadlineCutoff(query))
+        .count('* as total')
+        .pojo();
+      if (query.provider !== undefined) builder.where('provider', query.provider);
+      this.#scopeDisputes(builder, query.owners);
+      return toCount(await builder);
+    });
   }
 
   async listOpenDisputes(query: OpenDisputeQuery): Promise<DisputeListItem[]> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return [];
-    // Oldest FIRST, and it is the opposite of every other list here. With no deadline to sort
-    // on, "nobody has answered this for eleven days" is the only priority signal there is.
-    const builder = this.#disputeModel
-      .query()
-      .whereIn('status', [...OPEN_DISPUTE_STATUSES])
-      .orderBy('created_at', 'asc');
-    if (query.provider !== undefined) builder.where('provider', query.provider);
-    this.#scopeDisputes(builder, query.owners);
-    const rows = (await builder
-      .limit(clampSize(query.size))
-      .offset(listOffset(query.page, query.size))) as DisputeInstance[];
-    return rows.map(disputeItem);
+    return this.#cached('listOpenDisputes', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return [];
+      // Oldest FIRST, and it is the opposite of every other list here. With no deadline to sort
+      // on, "nobody has answered this for eleven days" is the only priority signal there is.
+      const builder = this.#disputeModel
+        .query()
+        .whereIn('status', [...OPEN_DISPUTE_STATUSES])
+        .orderBy('created_at', 'asc');
+      if (query.provider !== undefined) builder.where('provider', query.provider);
+      this.#scopeDisputes(builder, query.owners);
+      const rows = (await builder
+        .limit(clampSize(query.size))
+        .offset(listOffset(query.page, query.size))) as DisputeInstance[];
+      return rows.map(disputeItem);
+    });
   }
 
   async countOpenDisputes(query: { provider?: string } & OwnerScoped): Promise<number> {
-    await this.#ready();
-    if (!(await this.#hasDisputesTable())) return 0;
-    const builder = this.#disputeModel
-      .query()
-      .whereIn('status', [...OPEN_DISPUTE_STATUSES])
-      .count('* as total')
-      .pojo();
-    if (query.provider !== undefined) builder.where('provider', query.provider);
-    this.#scopeDisputes(builder, query.owners);
-    return toCount(await builder);
+    return this.#cached('countOpenDisputes', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasDisputesTable())) return 0;
+      const builder = this.#disputeModel
+        .query()
+        .whereIn('status', [...OPEN_DISPUTE_STATUSES])
+        .count('* as total')
+        .pojo();
+      if (query.provider !== undefined) builder.where('provider', query.provider);
+      this.#scopeDisputes(builder, query.owners);
+      return toCount(await builder);
+    });
   }
 
   async recordAuditEvent(event: {
@@ -1401,6 +1556,7 @@ export class LucidBillingStore
     createdAt?: Date;
   }): Promise<AuditEventListItem | null> {
     await this.#ready();
+    this.#invalidate();
     if (!(await this.#hasAuditTable())) return null;
     const row = new this.#auditEventModel() as AuditEventInstance;
     row.action = event.action;
@@ -1414,27 +1570,32 @@ export class LucidBillingStore
     row.metadata = event.metadata ?? null;
     if (event.createdAt !== undefined) row.createdAt = DateTime.fromJSDate(event.createdAt);
     await row.save();
+    this.#invalidate();
     return auditItem(row);
   }
 
   async listAuditEvents(query: AuditEventQuery): Promise<AuditEventListItem[]> {
-    await this.#ready();
-    if (!(await this.#hasAuditTable())) return [];
-    const builder = this.#auditEventModel
-      .query()
-      .orderBy('created_at', 'desc')
-      .orderBy('id', 'desc');
-    this.#applyAuditFilters(builder, query);
-    const rows = (await this.#page(builder, query)) as AuditEventInstance[];
-    return rows.map(auditItem);
+    return this.#cached('listAuditEvents', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasAuditTable())) return [];
+      const builder = this.#auditEventModel
+        .query()
+        .orderBy('created_at', 'desc')
+        .orderBy('id', 'desc');
+      this.#applyAuditFilters(builder, query);
+      const rows = (await this.#page(builder, query)) as AuditEventInstance[];
+      return rows.map(auditItem);
+    });
   }
 
   async countAuditEvents(query: AuditEventCountQuery): Promise<number> {
-    await this.#ready();
-    if (!(await this.#hasAuditTable())) return 0;
-    const builder = this.#auditEventModel.query().count('* as total').pojo();
-    this.#applyAuditFilters(builder, query);
-    return toCount(await builder);
+    return this.#cached('countAuditEvents', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasAuditTable())) return 0;
+      const builder = this.#auditEventModel.query().count('* as total').pojo();
+      this.#applyAuditFilters(builder, query);
+      return toCount(await builder);
+    });
   }
 
   /** The audit filter, applied identically by the list and the count — see `#matchesCount`'s
@@ -1465,6 +1626,7 @@ export class LucidBillingStore
     normalized?: unknown;
   }): Promise<WebhookEventInstance | null> {
     await this.#ready();
+    this.#invalidate();
     const row = new this.#webhookEventModel() as WebhookEventInstance;
     row.gatewayEventId = event.gatewayEventId;
     row.provider = event.provider;
@@ -1483,6 +1645,7 @@ export class LucidBillingStore
     // concurrent deliveries of the same event through, and every other one lands below.
     try {
       await row.save();
+      this.#invalidate();
       return row;
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
@@ -1533,6 +1696,7 @@ export class LucidBillingStore
       ...fields,
       updatedAt: DateTime.now().toFormat(format),
     });
+    this.#invalidate();
     return affectedRows(result) > 0;
   }
 
@@ -1547,43 +1711,47 @@ export class LucidBillingStore
   }
 
   async listWebhookEvents(query: WebhookEventListQuery): Promise<WebhookEventListItem[]> {
-    await this.#ready();
-    const builder = this.#webhookEventModel
-      .query()
-      .orderBy('created_at', 'desc')
-      .orderBy('id', 'desc');
-    if (query.status !== undefined) builder.where('status', query.status);
-    if (query.provider !== undefined) builder.where('provider', query.provider);
-    if (query.type !== undefined) builder.where('type', query.type);
-    const rows = (await this.#page(builder, query)) as WebhookEventInstance[];
-    return rows.map(webhookEventItem);
+    return this.#cached('listWebhookEvents', [query], async () => {
+      await this.#ready();
+      const builder = this.#webhookEventModel
+        .query()
+        .orderBy('created_at', 'desc')
+        .orderBy('id', 'desc');
+      if (query.status !== undefined) builder.where('status', query.status);
+      if (query.provider !== undefined) builder.where('provider', query.provider);
+      if (query.type !== undefined) builder.where('type', query.type);
+      const rows = (await this.#page(builder, query)) as WebhookEventInstance[];
+      return rows.map(webhookEventItem);
+    });
   }
 
   async listWebhookEventsForPayment(
     paymentGatewayId: string,
     query: { size?: number } = {},
   ): Promise<WebhookEventListItem[]> {
-    await this.#ready();
-    // An empty needle would match the whole table — the timeline of "no payment at all".
-    if (paymentGatewayId === '') return [];
-    const size = clampSize(query.size);
-    if (!(await this.#hasColumn(this.#webhookEventModel, 'payment_gateway_id'))) {
-      return (await this.#payloadMentioning(paymentGatewayId, size, false)).map(webhookEventItem);
-    }
-    // Rows recorded with the column are an indexed equality. Rows recorded before it existed
-    // (`NULL`) can only be found in their payload; the `IS NULL` keeps that scan to them.
-    const [recorded, older] = await Promise.all([
-      this.#webhookEventModel
-        .query()
-        .where('payment_gateway_id', paymentGatewayId)
-        .orderBy('created_at', 'desc')
-        .limit(size) as unknown as Promise<WebhookEventInstance[]>,
-      this.#payloadMentioning(paymentGatewayId, size, true),
-    ]);
-    return [...recorded, ...older]
-      .sort((a, b) => b.createdAt.toMillis() - a.createdAt.toMillis())
-      .slice(0, size)
-      .map(webhookEventItem);
+    return this.#cached('listWebhookEventsForPayment', [paymentGatewayId, query], async () => {
+      await this.#ready();
+      // An empty needle would match the whole table — the timeline of "no payment at all".
+      if (paymentGatewayId === '') return [];
+      const size = clampSize(query.size);
+      if (!(await this.#hasColumn(this.#webhookEventModel, 'payment_gateway_id'))) {
+        return (await this.#payloadMentioning(paymentGatewayId, size, false)).map(webhookEventItem);
+      }
+      // Rows recorded with the column are an indexed equality. Rows recorded before it existed
+      // (`NULL`) can only be found in their payload; the `IS NULL` keeps that scan to them.
+      const [recorded, older] = await Promise.all([
+        this.#webhookEventModel
+          .query()
+          .where('payment_gateway_id', paymentGatewayId)
+          .orderBy('created_at', 'desc')
+          .limit(size) as unknown as Promise<WebhookEventInstance[]>,
+        this.#payloadMentioning(paymentGatewayId, size, true),
+      ]);
+      return [...recorded, ...older]
+        .sort((a, b) => b.createdAt.toMillis() - a.createdAt.toMillis())
+        .slice(0, size)
+        .map(webhookEventItem);
+    });
   }
 
   /** The ledger rows whose stored payload contains `needle`, newest first. */
@@ -1610,50 +1778,56 @@ export class LucidBillingStore
   async findWebhookEventByGatewayEventId(
     gatewayEventId: string,
   ): Promise<WebhookEventListItem | null> {
-    await this.#ready();
-    const row = (await this.#webhookEventModel.findBy(
-      'gateway_event_id',
-      gatewayEventId,
-    )) as WebhookEventInstance | null;
-    if (!row) return null;
-    return webhookEventItem(row);
+    return this.#cached('findWebhookEventByGatewayEventId', [gatewayEventId], async () => {
+      await this.#ready();
+      const row = (await this.#webhookEventModel.findBy(
+        'gateway_event_id',
+        gatewayEventId,
+      )) as WebhookEventInstance | null;
+      if (!row) return null;
+      return webhookEventItem(row);
+    });
   }
 
   async countWebhookEvents(query: WebhookEventCountQuery): Promise<number> {
-    await this.#ready();
-    const builder = this.#webhookEventModel.query().count('* as total').pojo();
-    if (query.status !== undefined) builder.where('status', query.status);
-    if (query.provider !== undefined) builder.where('provider', query.provider);
-    if (query.type !== undefined) builder.where('type', query.type);
-    if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
-    if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
-    return toCount(await builder);
+    return this.#cached('countWebhookEvents', [query], async () => {
+      await this.#ready();
+      const builder = this.#webhookEventModel.query().count('* as total').pojo();
+      if (query.status !== undefined) builder.where('status', query.status);
+      if (query.provider !== undefined) builder.where('provider', query.provider);
+      if (query.type !== undefined) builder.where('type', query.type);
+      if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
+      if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
+      return toCount(await builder);
+    });
   }
 
   async webhookEventBreakdown(query: BillingCountQuery): Promise<WebhookEventBreakdownLine[]> {
-    await this.#ready();
-    const builder = this.#webhookEventModel
-      .query()
-      .select('provider', 'type')
-      .count('* as total')
-      .groupBy('provider', 'type')
-      .orderBy('total', 'desc')
-      .pojo();
-    if (query.status !== undefined) builder.where('status', query.status);
-    if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
-    if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
-    // Through `unknown`: the query builder is typed as yielding model instances, but a
-    // grouped `select(...).count(...)` yields aggregate rows, which do not overlap with it.
-    const rows = (await builder) as unknown as Array<{
-      provider: string;
-      type: string;
-      total: string | number;
-    }>;
-    return rows.map((row) => ({
-      provider: row.provider,
-      type: row.type,
-      count: Number(row.total),
-    }));
+    return this.#cached('webhookEventBreakdown', [query], async () => {
+      await this.#ready();
+      const builder = this.#webhookEventModel
+        .query()
+        .select('provider', 'type')
+        .count('* as total')
+        .groupBy('provider', 'type')
+        .orderBy('total', 'desc')
+        .pojo();
+      if (query.status !== undefined) builder.where('status', query.status);
+      if (query.createdBefore !== undefined) builder.where('created_at', '<', query.createdBefore);
+      if (query.createdAfter !== undefined) builder.where('created_at', '>=', query.createdAfter);
+      // Through `unknown`: the query builder is typed as yielding model instances, but a
+      // grouped `select(...).count(...)` yields aggregate rows, which do not overlap with it.
+      const rows = (await builder) as unknown as Array<{
+        provider: string;
+        type: string;
+        total: string | number;
+      }>;
+      return rows.map((row) => ({
+        provider: row.provider,
+        type: row.type,
+        count: Number(row.total),
+      }));
+    });
   }
 
   async recordUsage(event: {
@@ -1666,6 +1840,7 @@ export class LucidBillingStore
     recordedAt?: Date;
   }): Promise<UsageEventInstance> {
     await this.#ready();
+    this.#invalidate();
     const row = new this.#usageEventModel() as UsageEventInstance;
     row.subscriptionId = event.subscriptionId ?? null;
     row.customerId = event.customerId ?? null;
@@ -1676,6 +1851,7 @@ export class LucidBillingStore
     row.metadata = event.metadata ?? {};
     row.recordedAt = event.recordedAt ? DateTime.fromJSDate(event.recordedAt) : DateTime.now();
     await row.save();
+    this.#invalidate();
     return row;
   }
 
@@ -1689,43 +1865,48 @@ export class LucidBillingStore
       to?: Date;
     } & OwnerScoped,
   ): Promise<Array<{ meter: string; quantity: number }>> {
-    await this.#ready();
-    const builder = this.#usageEventModel
-      .query()
-      .select('meter')
-      .sum('quantity as quantity')
-      .groupBy('meter')
-      .pojo();
-    // Every filter combines, as in InMemoryBillingStore — dropping `customerId` when a
-    // subscription is given would over-count in production and not in tests.
-    if (query.subscriptionId !== undefined) builder.where('subscription_id', query.subscriptionId);
-    if (query.customerId !== undefined) builder.where('customer_id', query.customerId);
-    // Both halves, always: a scope id is only unique within its type.
-    if (query.scope !== undefined) {
-      builder.where('scope_type', query.scope.type).where('scope_id', query.scope.id);
-    }
-    if (query.meter !== undefined) builder.where('meter', query.meter);
-    if (query.from !== undefined) builder.where('recorded_at', '>=', query.from);
-    if (query.to !== undefined) builder.where('recorded_at', '<', query.to);
-    this.#scopeByCustomer(builder, 'customer_id', query.owners);
-    const rows = await builder;
-    return (rows as Array<{ meter: string; quantity: string | number }>).map((row) => ({
-      meter: row.meter,
-      quantity: Number(row.quantity),
-    }));
+    return this.#cached('usageReport', [query], async () => {
+      await this.#ready();
+      const builder = this.#usageEventModel
+        .query()
+        .select('meter')
+        .sum('quantity as quantity')
+        .groupBy('meter')
+        .pojo();
+      // Every filter combines, as in InMemoryBillingStore — dropping `customerId` when a
+      // subscription is given would over-count in production and not in tests.
+      if (query.subscriptionId !== undefined)
+        builder.where('subscription_id', query.subscriptionId);
+      if (query.customerId !== undefined) builder.where('customer_id', query.customerId);
+      // Both halves, always: a scope id is only unique within its type.
+      if (query.scope !== undefined) {
+        builder.where('scope_type', query.scope.type).where('scope_id', query.scope.id);
+      }
+      if (query.meter !== undefined) builder.where('meter', query.meter);
+      if (query.from !== undefined) builder.where('recorded_at', '>=', query.from);
+      if (query.to !== undefined) builder.where('recorded_at', '<', query.to);
+      this.#scopeByCustomer(builder, 'customer_id', query.owners);
+      const rows = await builder;
+      return (rows as Array<{ meter: string; quantity: string | number }>).map((row) => ({
+        meter: row.meter,
+        quantity: Number(row.quantity),
+      }));
+    });
   }
 
   async revenue(query: { from?: Date; to?: Date } & OwnerScoped): Promise<number> {
-    await this.#ready();
-    const builder = this.#paymentModel
-      .query()
-      .where('status', 'paid')
-      .sum('amount as total')
-      .pojo();
-    this.#scopeByCustomer(builder, 'customer_id', query.owners);
-    if (query.from !== undefined) builder.where('paid_at', '>=', query.from);
-    if (query.to !== undefined) builder.where('paid_at', '<', query.to);
-    return toCount(await builder);
+    return this.#cached('revenue', [query], async () => {
+      await this.#ready();
+      const builder = this.#paymentModel
+        .query()
+        .where('status', 'paid')
+        .sum('amount as total')
+        .pojo();
+      this.#scopeByCustomer(builder, 'customer_id', query.owners);
+      if (query.from !== undefined) builder.where('paid_at', '>=', query.from);
+      if (query.to !== undefined) builder.where('paid_at', '<', query.to);
+      return toCount(await builder);
+    });
   }
 
   /**
@@ -1748,34 +1929,41 @@ export class LucidBillingStore
    * "refunded_amount" does not exist` at a dashboard that is merely loading its overview.
    */
   async netRevenue(query: { from?: Date; to?: Date } & OwnerScoped): Promise<number> {
-    await this.#ready();
-    if (!(await this.#hasColumn(this.#paymentModel, 'refunded_amount'))) {
-      return this.revenue(query);
-    }
-    const builder = this.#paymentModel.query().where('status', 'paid').pojo();
-    builder.select(builder.client.raw('SUM(amount - COALESCE(refunded_amount, 0)) as total'));
-    this.#scopeByCustomer(builder, 'customer_id', query.owners);
-    if (query.from !== undefined) builder.where('paid_at', '>=', query.from);
-    if (query.to !== undefined) builder.where('paid_at', '<', query.to);
-    return toCount(await builder);
+    return this.#cached('netRevenue', [query], async () => {
+      await this.#ready();
+      if (!(await this.#hasColumn(this.#paymentModel, 'refunded_amount'))) {
+        return this.revenue(query);
+      }
+      const builder = this.#paymentModel.query().where('status', 'paid').pojo();
+      builder.select(builder.client.raw('SUM(amount - COALESCE(refunded_amount, 0)) as total'));
+      this.#scopeByCustomer(builder, 'customer_id', query.owners);
+      if (query.from !== undefined) builder.where('paid_at', '>=', query.from);
+      if (query.to !== undefined) builder.where('paid_at', '<', query.to);
+      return toCount(await builder);
+    });
   }
 
   async countActiveSubscriptions(query: OwnerScoped = {}): Promise<number> {
-    await this.#ready();
-    const builder = this.#subscriptionModel
-      .query()
-      .whereIn('status', ['active', 'trialing'])
-      .count('* as total')
-      .pojo();
-    this.#scopeByCustomer(builder, 'customer_id', query.owners);
-    return toCount(await builder);
+    return this.#cached('countActiveSubscriptions', [query], async () => {
+      await this.#ready();
+      const builder = this.#subscriptionModel
+        .query()
+        .whereIn('status', ['active', 'trialing'])
+        .count('* as total')
+        .pojo();
+      this.#scopeByCustomer(builder, 'customer_id', query.owners);
+      return toCount(await builder);
+    });
   }
 }
 
 /** Builder matching the authkit `lucidStores(...)` convention. */
 export function lucidBillingStore(
   models: BillingModels = {},
-  options: BillingDatabaseOptions = {},
+  options: {
+    autoCreateSchema?: boolean;
+    cache?: boolean | BillingReadCacheOptions;
+  } & BillingDatabaseOptions = {},
 ): BillingStore {
   return new LucidBillingStore(models, options);
 }

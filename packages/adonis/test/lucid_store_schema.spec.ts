@@ -26,6 +26,8 @@ describe('LucidBillingStore schema gate', () => {
         name !== 'disableAutoCreateSchema' &&
         // Reads the dialect off the configuration; never a round trip.
         name !== 'assertDatabase' &&
+        // Clears the in-memory read cache; never a round trip.
+        name !== 'clearCache' &&
         typeof (LucidBillingStore.prototype as unknown as Record<string, unknown>)[name] ===
           'function',
     );

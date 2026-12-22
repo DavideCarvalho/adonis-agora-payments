@@ -262,4 +262,40 @@ describe('default models on SQLite', () => {
     expect(await store.countDisputes({ provider: 'asaas', paymentGatewayId: 'pay_1' })).toBe(1);
     expect(await store.countSubscriptions({ provider: 'asaas', customerId: 'cus_1' })).toBe(1);
   });
+
+  it('caches reads by default, clears on writes/clearCache, and can be disabled', async () => {
+    await store.savePayment({
+      gatewayId: 'pay_cache',
+      provider: 'asaas',
+      status: 'paid',
+      amount: 100,
+      currency: 'BRL',
+    });
+    expect((await store.findPaymentByGatewayId('pay_cache'))?.status).toBe('paid');
+    // Out-of-band write is hidden while the cached read is fresh.
+    await db.connection().from('billing_payments').where('gateway_id', 'pay_cache').update({
+      status: 'refunded',
+    });
+    expect((await store.findPaymentByGatewayId('pay_cache'))?.status).toBe('paid');
+    store.clearCache();
+    expect((await store.findPaymentByGatewayId('pay_cache'))?.status).toBe('refunded');
+
+    // A write through the store invalidates the cache immediately.
+    await store.savePayment({
+      gatewayId: 'pay_cache',
+      provider: 'asaas',
+      status: 'paid',
+      amount: 100,
+      currency: 'BRL',
+    });
+    expect((await store.findPaymentByGatewayId('pay_cache'))?.status).toBe('paid');
+
+    const uncached = new LucidBillingStore({}, { cache: false });
+    expect((await uncached.findPaymentByGatewayId('pay_cache'))?.status).toBe('paid');
+    await db.connection().from('billing_payments').where('gateway_id', 'pay_cache').update({
+      status: 'refunded',
+    });
+    expect((await uncached.findPaymentByGatewayId('pay_cache'))?.status).toBe('refunded');
+    await store.clearCache();
+  });
 });

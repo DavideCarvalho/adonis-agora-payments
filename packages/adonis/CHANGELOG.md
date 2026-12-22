@@ -1,5 +1,11 @@
 # @adonis-agora/payments
 
+## 1.3.1
+
+### Patch Changes
+
+- [#359](https://github.com/DavideCarvalho/adonis-agora-payments/pull/359) [`55aaa64`](https://github.com/DavideCarvalho/adonis-agora-payments/commit/55aaa64692de245bf2d47ca033de50453a39eca1) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Reuse the payment, subscription and dispute rows already loaded by webhook handlers during saves, removing duplicate SELECTs from existing-row webhook updates.
+
 ## 1.3.0
 
 ### Minor Changes

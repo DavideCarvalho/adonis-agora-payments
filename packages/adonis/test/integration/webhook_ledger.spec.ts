@@ -260,6 +260,67 @@ describe('webhook ledger (integration)', () => {
     expect(statements, statements.join('\n')).toHaveLength(4);
   });
 
+  it('updates an existing payment in four round trips, reusing the row the handler already read', async () => {
+    // Claim (INSERT), the handler's lookup (SELECT), the update (UPDATE), mark processed (UPDATE) —
+    // the save must not look the same payment up a second time.
+    await store.savePayment({
+      gatewayId: 'pay_refund_count',
+      provider: 'asaas',
+      status: 'paid',
+      amount: 19900,
+      currency: 'BRL',
+    });
+    statements.length = 0;
+    const processor = new WebhookProcessor({ store });
+    expect(
+      await processor.process({
+        id: 'evt_refund_count',
+        provider: 'asaas',
+        type: 'payment.refunded',
+        data: { gatewayId: 'pay_refund_count', amount: 19900, currency: 'BRL' },
+        raw: { event: 'PAYMENT_REFUNDED' },
+      }),
+    ).toBe(true);
+    expect(statements, statements.join('\n')).toHaveLength(4);
+    expect((await store.findPaymentByGatewayId('pay_refund_count'))?.status).toBe('refunded');
+  });
+
+  it('closes a dispute without an id in six round trips, reusing the open dispute row', async () => {
+    // Claim (INSERT), payment lookup (SELECT), payment back to paid (UPDATE), open-dispute lookup
+    // (SELECT), dispute close (UPDATE), mark processed (UPDATE).
+    await store.savePayment({
+      gatewayId: 'pay_close_count',
+      provider: 'asaas',
+      status: 'disputed',
+      amount: 19900,
+      currency: 'BRL',
+    });
+    await store.saveDispute({
+      gatewayId: 'dispute:asaas:pay_close_count',
+      paymentGatewayId: 'pay_close_count',
+      provider: 'asaas',
+      status: 'open',
+      reason: 'fraud',
+      evidenceDueBy: new Date(Date.now() + 48 * 3600_000),
+    });
+    statements.length = 0;
+    const processor = new WebhookProcessor({ store });
+    expect(
+      await processor.process({
+        id: 'evt_close_count',
+        provider: 'asaas',
+        type: 'payment.dispute_closed',
+        data: { gatewayId: 'pay_close_count', outcome: 'won' },
+        raw: { event: 'PAYMENT_DISPUTE_CLOSED' },
+      }),
+    ).toBe(true);
+    expect(statements, statements.join('\n')).toHaveLength(6);
+    expect((await store.findPaymentByGatewayId('pay_close_count'))?.status).toBe('paid');
+    expect((await store.findDisputeByGatewayId('dispute:asaas:pay_close_count'))?.status).toBe(
+      'won',
+    );
+  });
+
   describe("a payment's timeline", () => {
     it('finds rows by the recorded payment id, with the payload scan kept to older rows', async () => {
       const processor = new WebhookProcessor({ store });

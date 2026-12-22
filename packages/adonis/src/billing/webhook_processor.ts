@@ -4,6 +4,12 @@ import type { PaymentsDriver } from '../driver.js';
 import type { WebhookEvent } from '../types.js';
 import type { BillingStore } from './billing_store.js';
 import {
+  attachPrefetched,
+  PREFETCHED_DISPUTE,
+  PREFETCHED_PAYMENT,
+  PREFETCHED_SUBSCRIPTION,
+} from './prefetch.js';
+import {
   type DisputeWebhookData,
   isDisputeWebhookData,
   isPaymentWebhookData,
@@ -279,23 +285,29 @@ export class WebhookProcessor {
     const { gatewayId, amount, currency, externalReference } = event.data;
     const existing = await this.#store.findPaymentByGatewayId(gatewayId);
     if (existing) {
-      await this.#store.savePayment({
-        gatewayId,
-        provider: event.provider,
-        status: 'refunded',
-        amount,
-        currency,
-        // A FULL refund, by definition — a partial one arrives as `payment.updated`, because
-        // this handler writes the whole charge off. Recorded so `amount - refundedAmount` is
-        // the net figure on every refunded row, not just the partial ones.
-        refundedAmount: amount,
-        ...(externalReference !== undefined ? { externalReference } : {}),
-        ...(existing.customerId !== undefined ? { customerId: existing.customerId } : {}),
-        ...(existing.subscriptionId !== undefined
-          ? { subscriptionId: existing.subscriptionId }
-          : {}),
-        payload: event.raw,
-      });
+      await this.#store.savePayment(
+        attachPrefetched(
+          {
+            gatewayId,
+            provider: event.provider,
+            status: 'refunded',
+            amount,
+            currency,
+            // A FULL refund, by definition — a partial one arrives as `payment.updated`, because
+            // this handler writes the whole charge off. Recorded so `amount - refundedAmount` is
+            // the net figure on every refunded row, not just the partial ones.
+            refundedAmount: amount,
+            ...(externalReference !== undefined ? { externalReference } : {}),
+            ...(existing.customerId !== undefined ? { customerId: existing.customerId } : {}),
+            ...(existing.subscriptionId !== undefined
+              ? { subscriptionId: existing.subscriptionId }
+              : {}),
+            payload: event.raw,
+          },
+          PREFETCHED_PAYMENT,
+          existing,
+        ),
+      );
     }
     publishPayments('payment.refunded', {
       gatewayId,
@@ -331,26 +343,32 @@ export class WebhookProcessor {
 
     const settledAt = parseInstant(event.data.paidAt);
     const target = this.#updatedStatus(existing.status, status);
-    await this.#store.savePayment({
-      gatewayId,
-      provider: event.provider,
-      status: target,
-      // The charge's own amount, which an update CAN legitimately change — editing the value
-      // of a pending boleto is what `PAYMENT_UPDATED` means on Asaas. A partial refund does
-      // not change it: the refunded part travels as `refundedAmount`, so `amount` stays the
-      // charge and `amount - refundedAmount` stays the net. Never divide either.
-      amount,
-      currency,
-      ...(existing.customerId !== null ? { customerId: existing.customerId } : {}),
-      ...(existing.subscriptionId !== null ? { subscriptionId: existing.subscriptionId } : {}),
-      ...(externalReference !== undefined ? { externalReference } : {}),
-      ...(refundedAmount !== undefined ? { refundedAmount } : {}),
-      // Absent leaves the stored one alone — see `savePayment`. An update is exactly the
-      // event that carries no settlement date, and blanking `paid_at` here would drop the row
-      // out of every windowed revenue figure.
-      ...(settledAt !== null ? { paidAt: settledAt } : {}),
-      payload: event.raw,
-    });
+    await this.#store.savePayment(
+      attachPrefetched(
+        {
+          gatewayId,
+          provider: event.provider,
+          status: target,
+          // The charge's own amount, which an update CAN legitimately change — editing the value
+          // of a pending boleto is what `PAYMENT_UPDATED` means on Asaas. A partial refund does
+          // not change it: the refunded part travels as `refundedAmount`, so `amount` stays the
+          // charge and `amount - refundedAmount` stays the net. Never divide either.
+          amount,
+          currency,
+          ...(existing.customerId !== null ? { customerId: existing.customerId } : {}),
+          ...(existing.subscriptionId !== null ? { subscriptionId: existing.subscriptionId } : {}),
+          ...(externalReference !== undefined ? { externalReference } : {}),
+          ...(refundedAmount !== undefined ? { refundedAmount } : {}),
+          // Absent leaves the stored one alone — see `savePayment`. An update is exactly the
+          // event that carries no settlement date, and blanking `paid_at` here would drop the row
+          // out of every windowed revenue figure.
+          ...(settledAt !== null ? { paidAt: settledAt } : {}),
+          payload: event.raw,
+        },
+        PREFETCHED_PAYMENT,
+        existing,
+      ),
+    );
 
     publishPayments('payment.updated', {
       gatewayId,
@@ -398,19 +416,25 @@ export class WebhookProcessor {
     const { gatewayId, amount, currency, externalReference } = event.data;
     const existing = await this.#store.findPaymentByGatewayId(gatewayId);
     if (existing) {
-      await this.#store.savePayment({
-        gatewayId,
-        provider: event.provider,
-        status: 'disputed',
-        amount,
-        currency,
-        ...(externalReference !== undefined ? { externalReference } : {}),
-        ...(existing.customerId !== undefined ? { customerId: existing.customerId } : {}),
-        ...(existing.subscriptionId !== undefined
-          ? { subscriptionId: existing.subscriptionId }
-          : {}),
-        payload: event.raw,
-      });
+      await this.#store.savePayment(
+        attachPrefetched(
+          {
+            gatewayId,
+            provider: event.provider,
+            status: 'disputed',
+            amount,
+            currency,
+            ...(externalReference !== undefined ? { externalReference } : {}),
+            ...(existing.customerId !== undefined ? { customerId: existing.customerId } : {}),
+            ...(existing.subscriptionId !== undefined
+              ? { subscriptionId: existing.subscriptionId }
+              : {}),
+            payload: event.raw,
+          },
+          PREFETCHED_PAYMENT,
+          existing,
+        ),
+      );
     }
     // The dispute row is written whether or not the payment is one we recorded: a chargeback
     // against a charge this install never saw is exactly the one somebody has to be told
@@ -506,19 +530,27 @@ export class WebhookProcessor {
           : undefined;
 
     if (target !== undefined && existing !== null) {
-      await this.#store.savePayment({
-        gatewayId,
-        provider: event.provider,
-        status: target,
-        // The dispute's amount can differ from the charge's — a partial dispute, or a
-        // currency conversion between the charge and the chargeback. The ROW keeps the
-        // amount it was charged for; the dispute's own figure stays on the payload.
-        amount: existing.amount,
-        currency: existing.currency,
-        ...(existing.customerId !== null ? { customerId: existing.customerId } : {}),
-        ...(existing.subscriptionId !== null ? { subscriptionId: existing.subscriptionId } : {}),
-        payload: event.raw,
-      });
+      await this.#store.savePayment(
+        attachPrefetched(
+          {
+            gatewayId,
+            provider: event.provider,
+            status: target,
+            // The dispute's amount can differ from the charge's — a partial dispute, or a
+            // currency conversion between the charge and the chargeback. The ROW keeps the
+            // amount it was charged for; the dispute's own figure stays on the payload.
+            amount: existing.amount,
+            currency: existing.currency,
+            ...(existing.customerId !== null ? { customerId: existing.customerId } : {}),
+            ...(existing.subscriptionId !== null
+              ? { subscriptionId: existing.subscriptionId }
+              : {}),
+            payload: event.raw,
+          },
+          PREFETCHED_PAYMENT,
+          existing,
+        ),
+      );
     }
 
     // The outcome IS the status: `won`/`lost`/`canceled`/`expired` are all `DisputeStatus`
@@ -558,11 +590,14 @@ export class WebhookProcessor {
    * two apart. Overwriting one row is the lesser error — a second row keyed on nothing could
    * never be closed, and would alert on its deadline forever.
    */
-  async #disputeKey(provider: string, data: DisputeWebhookData): Promise<string> {
-    if (data.disputeId !== undefined && data.disputeId !== '') return data.disputeId;
+  async #disputeTarget(
+    provider: string,
+    data: DisputeWebhookData,
+  ): Promise<{ key: string; existing?: unknown }> {
+    if (data.disputeId !== undefined && data.disputeId !== '') return { key: data.disputeId };
     const open = await this.#store.findOpenDisputeByPayment(data.gatewayId);
-    if (open !== null) return open.gatewayId;
-    return `dispute:${provider}:${data.gatewayId}`;
+    if (open !== null) return { key: open.gatewayId, existing: open };
+    return { key: `dispute:${provider}:${data.gatewayId}` };
   }
 
   /**
@@ -579,8 +614,9 @@ export class WebhookProcessor {
     fields: { status: string; closedAt?: Date },
   ): Promise<void> {
     const deadline = parseInstant(data.actionableUntil);
-    await this.#store.saveDispute({
-      gatewayId: await this.#disputeKey(event.provider, data),
+    const target = await this.#disputeTarget(event.provider, data);
+    const input = {
+      gatewayId: target.key,
       paymentGatewayId: data.gatewayId,
       provider: event.provider,
       status: fields.status,
@@ -594,7 +630,12 @@ export class WebhookProcessor {
       ...(data.outcome !== undefined ? { outcome: data.outcome } : {}),
       ...(fields.closedAt !== undefined ? { closedAt: fields.closedAt } : {}),
       payload: event.raw,
-    });
+    };
+    await this.#store.saveDispute(
+      target.existing !== undefined
+        ? attachPrefetched(input, PREFETCHED_DISPUTE, target.existing)
+        : input,
+    );
   }
 
   async #onSubscriptionChanged(event: WebhookEvent): Promise<void> {
@@ -635,16 +676,22 @@ export class WebhookProcessor {
     const data = event.data;
     const existing = await this.#store.findSubscriptionByGatewayId(data.gatewayId);
     if (existing) {
-      await this.#store.saveSubscription({
-        gatewayId: data.gatewayId,
-        provider: event.provider,
-        customerId: data.customerId,
-        status: 'canceled',
-        planId: existing.planId,
-        ...(data.trialEndsAt !== undefined ? { trialEndsAt: new Date(data.trialEndsAt) } : {}),
-        ...(data.endsAt !== undefined ? { endsAt: new Date(data.endsAt) } : {}),
-        payload: event.raw,
-      });
+      await this.#store.saveSubscription(
+        attachPrefetched(
+          {
+            gatewayId: data.gatewayId,
+            provider: event.provider,
+            customerId: data.customerId,
+            status: 'canceled',
+            planId: existing.planId,
+            ...(data.trialEndsAt !== undefined ? { trialEndsAt: new Date(data.trialEndsAt) } : {}),
+            ...(data.endsAt !== undefined ? { endsAt: new Date(data.endsAt) } : {}),
+            payload: event.raw,
+          },
+          PREFETCHED_SUBSCRIPTION,
+          existing,
+        ),
+      );
     }
     publishPayments('subscription.canceled', {
       gatewayId: data.gatewayId,

@@ -81,7 +81,7 @@ jobs:
     # The control plane's Redis transport is tested against a real Redis.
     services:
       redis:
-        image: redis:7-alpine
+        image: redis:8-alpine
         ports:
           - 6379:6379
     env:

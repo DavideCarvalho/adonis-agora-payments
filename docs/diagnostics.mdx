@@ -40,9 +40,9 @@ The catalog spans three layers, and the distinction matters for how you react:
 | --- | --- | --- | --- |
 | `charge.created` | gateway-action | a charge succeeded at the gateway | gatewayId, provider, amount, currency, method |
 | `charge.refunded` | gateway-action | a refund completed | gatewayId, provider, amount, currency |
-| `subscription.created` | both | created via API or confirmed by webhook | gatewayId, provider, customerId, planId |
-| `subscription.updated` | business | a subscription changed (webhook) | gatewayId, provider, customerId, status |
-| `subscription.canceled` | both | canceled via API or confirmed by webhook | gatewayId, provider |
+| `subscription.created` | both | created via API or confirmed by webhook | gatewayId, provider, customerId, planId (when known), status (from a webhook) |
+| `subscription.updated` | business | a subscription changed (webhook) | gatewayId, provider, customerId, status, planId (when known) |
+| `subscription.canceled` | both | canceled via API or confirmed by webhook | gatewayId, provider, customerId |
 | `payment.succeeded` | business | a webhook confirmed a payment | gatewayId, provider, amount, currency, externalReference |
 | `payment.failed` | business | a webhook confirmed a failed payment | gatewayId, provider, amount, currency, reason, externalReference |
 | `payment.refunded` | business | a webhook confirmed a refund | gatewayId, provider, amount, currency |

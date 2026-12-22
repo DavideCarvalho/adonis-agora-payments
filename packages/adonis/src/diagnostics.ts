@@ -126,17 +126,23 @@ export interface SubscriptionCreatedPayload {
   gatewayId: string;
   provider: string;
   customerId: string;
-  planId: string;
+  /** Absent when the gateway's webhook did not say it. */
+  planId?: string;
+  /** Set when a webhook reported it. */
+  status?: string;
 }
 export interface SubscriptionUpdatedPayload {
   gatewayId: string;
   provider: string;
   customerId: string;
   status: string;
+  /** Absent when the gateway's webhook did not say it. */
+  planId?: string;
 }
 export interface SubscriptionCanceledPayload {
   gatewayId: string;
   provider: string;
+  customerId: string;
 }
 /** Webhook-confirmed payment (normalized business event). */
 export interface PaymentSucceededPayload {
@@ -649,6 +655,7 @@ export function publishSubscriptionDiagnostics(
     publishPayments('subscription.canceled', {
       gatewayId: subscription.gatewayId,
       provider: subscription.provider,
+      customerId: subscription.customerId,
     });
   }
 }

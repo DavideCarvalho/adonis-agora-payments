@@ -666,6 +666,7 @@ export class WebhookProcessor {
       provider: event.provider,
       customerId: data.customerId,
       status: data.status,
+      ...(data.planId ? { planId: data.planId } : {}),
     });
   }
 
@@ -696,6 +697,7 @@ export class WebhookProcessor {
     publishPayments('subscription.canceled', {
       gatewayId: data.gatewayId,
       provider: event.provider,
+      customerId: data.customerId,
     });
   }
 }

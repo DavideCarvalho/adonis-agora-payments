@@ -1,5 +1,11 @@
 # @adonis-agora/payments
 
+## 1.4.0
+
+### Minor Changes
+
+- [#360](https://github.com/DavideCarvalho/adonis-agora-payments/pull/360) [`9d3b05f`](https://github.com/DavideCarvalho/adonis-agora-payments/commit/9d3b05ffb6910a5ea935d59223cc904d4ab13858) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - The diagnostics events of a subscription say more: `subscription.canceled` now has `customerId`, and the `subscription.created` and `subscription.updated` that come from a webhook have `planId` when the gateway sent it. `planId` was typed as always present on `subscription.created`, but a webhook never set it; it is now optional in the type.
+
 ## 1.3.1
 
 ### Patch Changes

@@ -325,6 +325,12 @@ await order.save()
 A unique index on the grant works just as well — `(order_id, kind)` on a credits table, an upsert,
 anything whose second execution is a no-op *at the database*.
 
+## An assistant that knows the plan
+
+With `@adonis-agora/agent`, [`memorySources.payments()`](/docs/agent/memory/sources#subscriptions) keeps each
+customer's plan and subscription state in the agent's memory, from the diagnostics events. It is a best-effort
+subscriber like the others: for an exact amount or due date, give the agent a tool that reads it.
+
 ## Choosing
 
 - **Grant credits, activate a subscription, anything the customer paid for** → folder or

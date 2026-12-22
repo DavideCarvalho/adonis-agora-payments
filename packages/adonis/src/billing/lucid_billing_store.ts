@@ -44,6 +44,12 @@ import {
 } from './mixins/index.js';
 import type { BillingOwnerScope } from './owner_scope.js';
 import {
+  PREFETCHED_DISPUTE,
+  PREFETCHED_PAYMENT,
+  PREFETCHED_SUBSCRIPTION,
+  prefetchedRow,
+} from './prefetch.js';
+import {
   assertBillingSchemaName,
   assertSchemaDialect,
   createBillingTables,
@@ -838,7 +844,11 @@ export class LucidBillingStore
     sub: Parameters<BillingStore['saveSubscription']>[0],
   ): Promise<SubscriptionInstance> {
     await this.#ready();
-    const existing = await this.findSubscriptionByGatewayId(sub.gatewayId);
+    const handoff = prefetchedRow<SubscriptionInstance>(sub, PREFETCHED_SUBSCRIPTION);
+    const existing =
+      handoff instanceof this.#subscriptionModel
+        ? handoff
+        : await this.findSubscriptionByGatewayId(sub.gatewayId);
     const row = (existing ?? new this.#subscriptionModel()) as SubscriptionInstance;
     row.gatewayId = sub.gatewayId;
     row.provider = sub.provider;
@@ -1075,7 +1085,11 @@ export class LucidBillingStore
     payload?: Record<string, unknown>;
   }): Promise<PaymentInstance> {
     await this.#ready();
-    const existing = await this.findPaymentByGatewayId(payment.gatewayId);
+    const handoff = prefetchedRow<PaymentInstance>(payment, PREFETCHED_PAYMENT);
+    const existing =
+      handoff instanceof this.#paymentModel
+        ? handoff
+        : await this.findPaymentByGatewayId(payment.gatewayId);
     const row = (existing ?? new this.#paymentModel()) as PaymentInstance;
     row.gatewayId = payment.gatewayId;
     row.provider = payment.provider;
@@ -1215,7 +1229,11 @@ export class LucidBillingStore
   }): Promise<DisputeInstance | null> {
     await this.#ready();
     if (!(await this.#hasDisputesTable())) return null;
-    const existing = await this.findDisputeByGatewayId(dispute.gatewayId);
+    const handoff = prefetchedRow<DisputeInstance>(dispute, PREFETCHED_DISPUTE);
+    const existing =
+      handoff instanceof this.#disputeModel
+        ? handoff
+        : await this.findDisputeByGatewayId(dispute.gatewayId);
     const row = (existing ?? new this.#disputeModel()) as DisputeInstance;
     row.gatewayId = dispute.gatewayId;
     row.paymentGatewayId = dispute.paymentGatewayId;

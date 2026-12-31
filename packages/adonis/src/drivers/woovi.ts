@@ -153,6 +153,7 @@ export class WooviDriver implements PaymentsDriver {
   // ── Payments ─────────────────────────────────────────────────────────────────────────
 
   async charge(input: ChargeInput): Promise<Payment> {
+    const customer = input.customerId ? await this.#chargeCustomer(input.customerId) : undefined;
     const data = await this.#client.charge.create({
       // Woovi's `correlationID` is the app's own reference — the routing key webhook
       // handlers read. Prefer the explicit `externalReference`, fall back to the
@@ -172,12 +173,29 @@ export class WooviDriver implements PaymentsDriver {
       // the difference is Woovi's, not an oversight here.
       value: input.amount,
       ...(input.description !== undefined ? { comment: input.description } : {}),
-      ...(input.customerId !== undefined ? { customer: input.customerId } : {}),
+      ...(customer !== undefined ? { customer } : {}),
     });
     const payment = this.#mapPayment(data);
     await emitInvoiceIfRequested(this.#invoiceCtx, input, payment, this);
     publishPaymentDiagnostics(payment);
     return payment;
+  }
+
+  /**
+   * The payer of a charge. Woovi takes an OBJECT here, not an id, so the stored customer is read
+   * back. A Pix charge does not need a payer: when it cannot be read, the charge goes without one.
+   */
+  async #chargeCustomer(customerId: string): Promise<Record<string, string> | undefined> {
+    const customer = await this.findCustomer(customerId);
+    if (customer?.name === undefined) return undefined;
+    // Woovi requires at least one contact field next to the name.
+    if (customer.email === undefined && customer.taxId === undefined) return undefined;
+    return {
+      name: customer.name,
+      ...(customer.email !== undefined ? { email: customer.email } : {}),
+      ...(customer.taxId !== undefined ? { taxID: customer.taxId } : {}),
+      correlationID: customer.id,
+    };
   }
 
   async findPayment(gatewayId: string): Promise<Payment | null> {
@@ -594,12 +612,28 @@ export class WooviDriver implements PaymentsDriver {
 
   // ── Mappers ──────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Woovi WRAPS a customer: create and get both answer `{ customer: {...} }`, and the customer is
+   * identified by `correlationID`. An answer without one is refused: an empty id would file every
+   * customer under the same `billing_customers` row.
+   */
   #mapCustomer(data: Record<string, unknown>): Customer {
-    const taxId = (data.taxID as { taxID?: string } | undefined)?.taxID;
+    const customer =
+      typeof data.customer === 'object' && data.customer !== null
+        ? (data.customer as Record<string, unknown>)
+        : data;
+    const id = asString(customer.correlationID) ?? asString(customer.id);
+    if (id === undefined) {
+      throw new Error('[payments] Woovi answered with a customer without an id (`correlationID`).');
+    }
+    // The SDK types `taxID` as an object on the customer; the API also takes and returns a string.
+    const taxId =
+      asString(customer.taxID) ??
+      asString((customer.taxID as { taxID?: unknown } | null | undefined)?.taxID);
     return {
-      id: String(data.id ?? data.correlationID ?? ''),
-      ...(typeof data.name === 'string' ? { name: data.name } : {}),
-      ...(typeof data.email === 'string' ? { email: data.email } : {}),
+      id,
+      ...(typeof customer.name === 'string' ? { name: customer.name } : {}),
+      ...(typeof customer.email === 'string' ? { email: customer.email } : {}),
       ...(taxId !== undefined ? { taxId } : {}),
     };
   }

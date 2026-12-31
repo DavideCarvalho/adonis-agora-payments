@@ -21,13 +21,7 @@ export type Currency = string;
  * `paid`, which grants access against money that can still evaporate.
  */
 export type BillingStatus =
-  | 'pending'
-  | 'authorized'
-  | 'paid'
-  | 'failed'
-  | 'refunded'
-  | 'canceled'
-  | 'disputed';
+  'pending' | 'authorized' | 'paid' | 'failed' | 'refunded' | 'canceled' | 'disputed';
 
 /**
  * `paused` is a real state, not a flavour of `active`: the subscription exists, will bill
@@ -35,13 +29,7 @@ export type BillingStatus =
  * several gateways forced — grants access to someone who is not paying.
  */
 export type SubscriptionStatus =
-  | 'trialing'
-  | 'active'
-  | 'paused'
-  | 'past_due'
-  | 'incomplete'
-  | 'canceled'
-  | 'ended';
+  'trialing' | 'active' | 'paused' | 'past_due' | 'incomplete' | 'canceled' | 'ended';
 
 /** How a payment was actually paid, as reported back on a {@link Payment}. */
 export type PaymentMethodType =
@@ -113,13 +101,7 @@ export interface MoneyAmount {
  * monitoring programme, so it can be worth refunding a dispute you would have won.
  */
 export type DisputeStatus =
-  | 'warning'
-  | 'open'
-  | 'under_review'
-  | 'won'
-  | 'lost'
-  | 'canceled'
-  | 'expired';
+  'warning' | 'open' | 'under_review' | 'won' | 'lost' | 'canceled' | 'expired';
 
 /** A chargeback or pre-chargeback alert, normalized across gateways. */
 export interface Dispute {

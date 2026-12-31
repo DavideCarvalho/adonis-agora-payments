@@ -55,6 +55,8 @@ describe('billing.schema on MySQL (integration)', () => {
               user: 'root',
               password: 'root',
               database: APP_DB,
+              // mysql2 >= 3.26 asks for this to log in without TLS; the server is a local throwaway container.
+              allowPublicKeyRetrieval: true,
             },
             pool: { min: 0, max: 4 },
           },

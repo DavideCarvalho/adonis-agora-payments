@@ -4,12 +4,7 @@ import type { BillingStore, ManagedSubscriptionInput } from './billing_store.js'
 
 /** The cycles a managed subscription can advance by. Mirrors `CreateSubscriptionInput.cycle`. */
 export type ManagedCycle =
-  | 'WEEKLY'
-  | 'BIWEEKLY'
-  | 'MONTHLY'
-  | 'QUARTERLY'
-  | 'SEMIANNUALLY'
-  | 'YEARLY';
+  'WEEKLY' | 'BIWEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'SEMIANNUALLY' | 'YEARLY';
 
 /** Whole months per cycle, for the cycles measured in months. */
 const MONTHS_PER_CYCLE: Partial<Record<ManagedCycle, number>> = {

@@ -19,13 +19,7 @@
  */
 
 export type Screen =
-  | 'overview'
-  | 'payments'
-  | 'customers'
-  | 'subscriptions'
-  | 'disputes'
-  | 'webhooks'
-  | 'activity';
+  'overview' | 'payments' | 'customers' | 'subscriptions' | 'disputes' | 'webhooks' | 'activity';
 
 export const SCREENS: ReadonlyArray<{ value: Screen; label: string }> = [
   { value: 'overview', label: 'Overview' },

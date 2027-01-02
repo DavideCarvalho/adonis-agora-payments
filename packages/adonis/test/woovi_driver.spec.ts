@@ -4,7 +4,7 @@ const createClientMock = vi.hoisted(() => ({
   create: vi.fn(),
   subscription: { create: vi.fn(), get: vi.fn() },
   charge: { create: vi.fn(), get: vi.fn() },
-  customer: { create: vi.fn() },
+  customer: { create: vi.fn(), get: vi.fn() },
   subAccount: { create: vi.fn(), get: vi.fn(), list: vi.fn() },
 }));
 
@@ -13,6 +13,8 @@ vi.mock('@woovi/node-sdk', () => ({
 }));
 
 import { WooviDriver } from '../src/drivers/woovi.js';
+import { ensureCustomer } from '../src/ensure_customer.js';
+import { InMemoryBillingStore } from '../src/testing/in_memory_billing_store.js';
 
 describe('WooviDriver', () => {
   it('maps PIX_AUTOMATIC_APPROVED to subscription.created', () => {
@@ -477,5 +479,71 @@ describe('WooviDriver: a reference shared by several charges', () => {
       {},
     );
     expect(event.data).toMatchObject({ externalReference: 'sub:abc' });
+  });
+});
+
+/**
+ * `@woovi/node-sdk` answers `{ customer: {...} }` for both create and get, and the customer is
+ * identified by `correlationID` — there is no `id`. Reading the envelope as if it were the customer
+ * gave every customer the id `''`, and one shared `billing_customers` row with it.
+ */
+describe('WooviDriver customers', () => {
+  const driver = () => new WooviDriver({ config: () => ({}) }, { appId: 'test' });
+  const ana = { name: 'Ana', email: 'ana@x.com', correlationID: 'corr-ana' };
+  const bia = { name: 'Bia', email: 'bia@x.com', correlationID: 'corr-bia' };
+
+  it('reads the id of the created customer from the envelope', async () => {
+    createClientMock.customer.create.mockResolvedValueOnce({
+      customer: { ...ana, taxID: { taxID: '24971563792', type: 'BR:CPF' } },
+    });
+    expect(await driver().createCustomer({ name: 'Ana', email: 'ana@x.com' })).toEqual({
+      id: 'corr-ana',
+      name: 'Ana',
+      email: 'ana@x.com',
+      taxId: '24971563792',
+    });
+  });
+
+  it('reads the id of a found customer from the envelope', async () => {
+    createClientMock.customer.get.mockResolvedValueOnce({ customer: ana });
+    expect(await driver().findCustomer('corr-ana')).toMatchObject({ id: 'corr-ana', name: 'Ana' });
+  });
+
+  it('refuses a created customer without an id instead of returning an empty one', async () => {
+    createClientMock.customer.create.mockResolvedValueOnce({ customer: { name: 'Ana' } });
+    await expect(driver().createCustomer({ name: 'Ana' })).rejects.toThrow(/without an id/);
+  });
+
+  it('two customers get two rows in billing_customers, each with its own owner', async () => {
+    const store = new InMemoryBillingStore();
+    createClientMock.customer.create
+      .mockResolvedValueOnce({ customer: ana })
+      .mockResolvedValueOnce({ customer: bia });
+    for (const id of ['1', '2']) {
+      await ensureCustomer(driver(), null, { name: id }, { store, owner: { type: 'User', id } });
+    }
+    const rows = await store.listCustomers({});
+    expect(rows.map((row) => [row.gatewayId, row.ownerId]).sort()).toEqual([
+      ['corr-ana', '1'],
+      ['corr-bia', '2'],
+    ]);
+  });
+
+  it('sends the payer of a charge as an object, never as a bare id', async () => {
+    createClientMock.customer.get.mockResolvedValueOnce({ customer: ana });
+    createClientMock.charge.create.mockResolvedValueOnce({ charge: { globalID: 'g1' } });
+    await driver().charge({ customerId: 'corr-ana', amount: 1000 });
+    expect(createClientMock.charge.create.mock.lastCall?.[0].customer).toEqual({
+      name: 'Ana',
+      email: 'ana@x.com',
+      correlationID: 'corr-ana',
+    });
+  });
+
+  it('charges without a payer when the customer cannot be read', async () => {
+    createClientMock.customer.get.mockRejectedValueOnce(new Error('404'));
+    createClientMock.charge.create.mockResolvedValueOnce({ charge: { globalID: 'g1' } });
+    await driver().charge({ customerId: 'gone', amount: 1000 });
+    expect(createClientMock.charge.create.mock.lastCall?.[0]).not.toHaveProperty('customer');
   });
 });
